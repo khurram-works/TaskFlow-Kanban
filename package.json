@@ -1,0 +1,20 @@
+{
+  "name": "taskflow-kanban",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c blue,green \"npm run dev:api\" \"npm run dev:web\"",
+    "dev:web": "npm run dev -w apps/web",
+    "dev:api": "npm run dev -w apps/api",
+    "prisma:generate": "prisma generate --schema=prisma/schema.prisma"
+  },
+  "devDependencies": {
+    "prisma": "^6.5.0",
+    "concurrently": "^9.1.2"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.5.0"
+  }
+}
