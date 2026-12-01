@@ -205,6 +205,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - Migrate: `npx prisma migrate dev`.  
    - Seed initial data (optional).
    - **Alignment note.** Follow the schema requirements in SPEC.md §3. Review the root Prisma schema and client setup before proposing migration work.
+   - **Complete.** Aligned the Prisma schema with SPEC.md §3 and added the [initial PostgreSQL migration](prisma/migrations/20261201174638_init/migration.sql). Prisma validation, client generation, and API TypeScript compilation passed. The migration applied to a dedicated PostgreSQL database. Rollback-only SQL checks verified column types, indexes, defaults, foreign keys, allowed values, sprint date ordering, per-sprint title uniqueness, and checklist cascade. A second deploy found no pending migrations.
 
 3. **API Route Boilerplate**  
    - Create `/app/api` folder.  

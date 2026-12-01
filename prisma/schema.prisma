@@ -7,30 +7,12 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-enum Role {
-  ADMIN
-  MANAGER
-  MEMBER
-}
-
-enum TaskStatus {
-  TODO
-  IN_PROGRESS
-  DONE
-}
-
-enum Priority {
-  LOW
-  MEDIUM
-  HIGH
-}
-
 model User {
-  id             String         @id @default(uuid())
-  email          String         @unique
-  name           String
-  hashedPassword String
-  role           Role           @default(MEMBER)
+  id             String         @id @default(uuid()) @db.Uuid
+  email          String         @unique @db.VarChar
+  name           String         @db.VarChar
+  hashedPassword String         @map("hashed_password") @db.VarChar
+  role           String         @default("MEMBER") @db.VarChar
   createdAt      DateTime       @default(now()) @map("created_at")
   updatedAt      DateTime       @updatedAt @map("updated_at")
   sprints        Sprint[]       @relation("SprintCreator")
@@ -43,11 +25,11 @@ model User {
 }
 
 model Sprint {
-  id        String   @id @default(uuid())
-  name      String
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar
   startDate DateTime @map("start_date")
   endDate   DateTime @map("end_date")
-  createdBy String   @map("created_by")
+  createdBy String   @map("created_by") @db.Uuid
   creator   User     @relation("SprintCreator", fields: [createdBy], references: [id])
   tasks     Task[]
   createdAt DateTime @default(now()) @map("created_at")
@@ -57,16 +39,16 @@ model Sprint {
 }
 
 model Task {
-  id          String          @id @default(uuid())
-  sprintId    String          @map("sprint_id")
+  id          String          @id @default(uuid()) @db.Uuid
+  sprintId    String          @map("sprint_id") @db.Uuid
   sprint      Sprint          @relation(fields: [sprintId], references: [id])
-  title       String
-  description String?
-  status      TaskStatus      @default(TODO)
-  priority    Priority        @default(MEDIUM)
-  assigneeId  String?         @map("assignee_id")
+  title       String          @db.VarChar
+  description String?         @db.Text
+  status      String          @default("TODO") @db.VarChar
+  priority    String          @default("MEDIUM") @db.VarChar
+  assigneeId  String?         @map("assignee_id") @db.Uuid
   assignee    User?           @relation("TaskAssignee", fields: [assigneeId], references: [id])
-  createdBy   String          @map("created_by")
+  createdBy   String          @map("created_by") @db.Uuid
   creator     User            @relation("TaskCreator", fields: [createdBy], references: [id])
   checklist   ChecklistItem[]
   comments    TaskComment[]
@@ -79,10 +61,10 @@ model Task {
 }
 
 model ChecklistItem {
-  id         String   @id @default(uuid())
-  taskId     String   @map("task_id")
+  id         String   @id @default(uuid()) @db.Uuid
+  taskId     String   @map("task_id") @db.Uuid
   task       Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
-  content    String
+  content    String   @db.VarChar
   isComplete Boolean  @default(false) @map("is_complete")
   createdAt  DateTime @default(now()) @map("created_at")
   updatedAt  DateTime @updatedAt @map("updated_at")
@@ -92,12 +74,12 @@ model ChecklistItem {
 }
 
 model TaskComment {
-  id        String   @id @default(uuid())
-  taskId    String   @map("task_id")
+  id        String   @id @default(uuid()) @db.Uuid
+  taskId    String   @map("task_id") @db.Uuid
   task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
-  userId    String   @map("user_id")
+  userId    String   @map("user_id") @db.Uuid
   user      User     @relation(fields: [userId], references: [id])
-  content   String
+  content   String   @db.Text
   createdAt DateTime @default(now()) @map("created_at")
 
   @@map("task_comments")
@@ -106,7 +88,7 @@ model TaskComment {
 model RefreshToken {
   id        String    @id @default(uuid())
   tokenHash String    @map("token_hash")
-  userId    String    @map("user_id")
+  userId    String    @map("user_id") @db.Uuid
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   expiresAt DateTime  @map("expires_at")
   revokedAt DateTime? @map("revoked_at")
