@@ -40,8 +40,8 @@ async function assertJson(
 test("versioned API foundation", async (t) => {
   Object.assign(process.env, {
     DATABASE_URL: "postgresql://test:test@127.0.0.1:1/test",
-    JWT_ACCESS_SECRET: "test-access-secret",
-    JWT_REFRESH_SECRET: "test-refresh-secret",
+    JWT_ACCESS_SECRET: "foundation-test-access-secret-32-bytes",
+    JWT_REFRESH_SECRET: "foundation-test-refresh-secret-32-bytes",
     WEB_ORIGIN: "http://127.0.0.1:3000",
   });
   const { createApp } = await import("../src/app.js");
@@ -79,26 +79,20 @@ test("versioned API foundation", async (t) => {
     }
   });
 
-  await t.test("auth endpoints keep their placeholder responses", async () => {
+  await t.test("auth validates requests without reaching the database", async () => {
     const routes = [
-      ["POST", "/auth/signup"],
-      ["POST", "/auth/login"],
-      ["POST", "/auth/refresh"],
-      ["DELETE", "/auth/logout"],
-    ];
+      ["/auth/signup", 400, "Bad Request", "Invalid authentication request body"],
+      ["/auth/login", 400, "Bad Request", "Invalid authentication request body"],
+      ["/auth/refresh", 401, "Unauthorized", "Missing or expired token"],
+    ] as const;
 
-    for (const [method, path] of routes) {
+    for (const [path, status, error, message] of routes) {
       const response = await fetch(`${apiUrl}${path}`, {
-        method,
-        ...(method === "POST" && {
-          headers: { "content-type": "application/json" },
-          body: "{}",
-        }),
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
       });
-      await assertJson(response, 501, {
-        error: "Not Implemented",
-        message: "Endpoint stub — not yet implemented",
-      }, `${method} ${path}`);
+      await assertJson(response, status, { error, message }, path);
     }
   });
 

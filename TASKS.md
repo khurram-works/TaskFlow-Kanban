@@ -198,6 +198,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - Store session data in a secure cookie.  
    - Implement `getServerSession` helper for API routes.
    - **Historical approach.** SPEC.md §§4 and 5 specify signup and login with email and password, along with JWT refresh and logout, through the separate API.
+   - **Complete.** Implemented Express signup, login, refresh, logout, and the bearer/cookie guard with database-backed identity. Verified scrypt and Unicode password handling, exact Origin checks, Secure cookie rules, fixed-deadline refresh rotation, immediate session revocation, and refresh/logout races. The API TypeScript check and all 17 [auth and foundation tests](apps/api/test/auth.test.ts) passed on a verified dedicated PostgreSQL database. Both fixture tables returned to their pre-test counts.
 
 2. **Prisma & Database**  
    - Run `npx prisma init`.  

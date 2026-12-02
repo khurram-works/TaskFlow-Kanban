@@ -1,9 +1,20 @@
 import type { NextFunction, Request, Response } from "express";
+import {
+  accessCookie,
+  assertTrustedOrigin,
+  readAuthCookie,
+  readBearerToken,
+  safeAuthFailure,
+  selectToken,
+  unauthorizedToken,
+} from "../lib/authHttp.js";
+import { verifyToken } from "../lib/authTokens.js";
+import { prisma } from "../lib/prisma.js";
 
 export type AuthUser = {
   id: string;
   email: string;
-  role: string;
+  role: "ADMIN" | "MANAGER" | "MEMBER";
 };
 
 declare global {
@@ -14,34 +25,26 @@ declare global {
   }
 }
 
-/**
- * Auth stub: accepts a Bearer token or access_token cookie.
- * Real JWT verification will replace the placeholder flag check later.
- */
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
-  const header = req.headers.authorization;
-  const bearer =
-    typeof header === "string" && header.startsWith("Bearer ")
-      ? header.slice("Bearer ".length).trim()
-      : undefined;
-  const cookieToken =
-    typeof req.cookies?.access_token === "string"
-      ? req.cookies.access_token
-      : undefined;
-  const token = bearer || cookieToken;
+export async function requireAuth(req: Request, _res: Response, next: NextFunction) {
+  try {
+    const bearer = readBearerToken(req);
+    assertTrustedOrigin(req);
+    const token = selectToken(bearer, readAuthCookie(req, accessCookie));
+    const now = new Date();
+    const claims = verifyToken(token, "access", now);
+    if (!claims) throw unauthorizedToken();
 
-  if (!token) {
-    res.status(401).json({ error: "Unauthorized", message: "Missing or expired token" });
-    return;
+    const session = await prisma.refreshToken.findFirst({
+      where: { id: claims.sid, userId: claims.sub, revokedAt: null, expiresAt: { gt: now } },
+      select: { user: { select: { id: true, email: true, role: true } } },
+    });
+    if (!session) throw unauthorizedToken();
+
+    const { id, email, role } = session.user;
+    if (role !== "ADMIN" && role !== "MANAGER" && role !== "MEMBER") throw unauthorizedToken();
+    req.user = { id, email, role };
+    next();
+  } catch (error) {
+    next(safeAuthFailure(error));
   }
-
-  // Placeholder: treat any non-empty token as unauthenticated until JWT verify lands.
-  const AUTH_STUB_ACCEPT = false;
-  if (!AUTH_STUB_ACCEPT) {
-    res.status(401).json({ error: "Unauthorized", message: "Missing or expired token" });
-    return;
-  }
-
-  req.user = { id: "stub", email: "stub@example.com", role: "MEMBER" };
-  next();
 }

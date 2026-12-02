@@ -14,10 +14,23 @@ function requireEnv(name: string): string {
   return value;
 }
 
+const jwtAccessSecret = requireEnv("JWT_ACCESS_SECRET");
+const jwtRefreshSecret = requireEnv("JWT_REFRESH_SECRET");
+if ([jwtAccessSecret, jwtRefreshSecret].some((secret) => Buffer.byteLength(secret) < 32)
+  || jwtAccessSecret === jwtRefreshSecret) {
+  throw new Error("JWT signing secrets must be distinct and at least 32 bytes each");
+}
+
+const webOrigin = process.env.WEB_ORIGIN ?? "http://localhost:3000";
+const parsedOrigin = URL.parse(webOrigin);
+if (!parsedOrigin || !["http:", "https:"].includes(parsedOrigin.protocol) || parsedOrigin.origin !== webOrigin) {
+  throw new Error("WEB_ORIGIN must be an exact HTTP or HTTPS origin");
+}
+
 export const config = {
   databaseUrl: requireEnv("DATABASE_URL"),
-  jwtAccessSecret: requireEnv("JWT_ACCESS_SECRET"),
-  jwtRefreshSecret: requireEnv("JWT_REFRESH_SECRET"),
-  webOrigin: process.env.WEB_ORIGIN ?? "http://localhost:3000",
+  jwtAccessSecret,
+  jwtRefreshSecret,
+  webOrigin,
   apiPort: Number(process.env.API_PORT ?? "4000"),
 };
