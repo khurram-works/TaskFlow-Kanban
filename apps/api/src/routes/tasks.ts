@@ -4,12 +4,10 @@ import { notImplemented } from "../middleware/errorHandler.js";
 
 const router = Router();
 
-router.use(requireAuth);
-
-router.get("/sprints/:sprintId/tasks", notImplemented);
-router.post("/sprints/:sprintId/tasks", notImplemented);
-router.get("/tasks/:id", notImplemented);
-router.patch("/tasks/:id", notImplemented);
-router.delete("/tasks/:id", notImplemented);
+router.get("/sprints/:sprintId/tasks", requireAuth, notImplemented);
+router.post("/sprints/:sprintId/tasks", requireAuth, notImplemented);
+router.get("/tasks/:id", requireAuth, notImplemented);
+router.patch("/tasks/:id", requireAuth, notImplemented);
+router.delete("/tasks/:id", requireAuth, notImplemented);
 
 export default router;

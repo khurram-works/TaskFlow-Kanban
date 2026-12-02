@@ -26,6 +26,18 @@ export function errorHandler(
     return;
   }
 
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "status" in err &&
+    err.status === 400 &&
+    "type" in err &&
+    err.type === "entity.parse.failed"
+  ) {
+    res.status(400).json({ error: "Bad Request", message: "Malformed JSON body" });
+    return;
+  }
+
   console.error(err);
   res.status(500).json({
     error: "Internal Server Error",

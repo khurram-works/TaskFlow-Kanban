@@ -4,10 +4,8 @@ import { notImplemented } from "../middleware/errorHandler.js";
 
 const router = Router();
 
-router.use(requireAuth);
-
-router.post("/tasks/:taskId/checklist", notImplemented);
-router.patch("/tasks/:taskId/checklist/:itemId", notImplemented);
-router.delete("/tasks/:taskId/checklist/:itemId", notImplemented);
+router.post("/tasks/:taskId/checklist", requireAuth, notImplemented);
+router.patch("/tasks/:taskId/checklist/:itemId", requireAuth, notImplemented);
+router.delete("/tasks/:taskId/checklist/:itemId", requireAuth, notImplemented);
 
 export default router;

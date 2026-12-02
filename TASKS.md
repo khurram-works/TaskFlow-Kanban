@@ -212,6 +212,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - Use a shared `apiHandler` wrapper that checks auth and returns JSON.  
    - Add error handling middleware (500, 400, 404).
    - **Historical route placement.** The API foundation is in `apps/api`. Follow SPEC.md §4 for error responses and middleware requirements.
+   - **Complete.** Applied the existing auth guard to the 15 registered protected routes. Added a versioned JSON 404 and a sanitized JSON 400 for malformed request bodies. The API TypeScript check and all seven [API foundation HTTP tests](apps/api/test/api-foundation.test.ts) passed, including the existing health, auth placeholder, and generic JSON 500 responses.
 
 4. **Implement CRUD**  
    - Use Prisma client for each endpoint.  

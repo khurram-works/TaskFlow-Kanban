@@ -4,12 +4,10 @@ import { notImplemented } from "../middleware/errorHandler.js";
 
 const router = Router();
 
-router.use(requireAuth);
-
-router.get("/", notImplemented);
-router.post("/", notImplemented);
-router.get("/:id", notImplemented);
-router.patch("/:id", notImplemented);
-router.delete("/:id", notImplemented);
+router.get("/", requireAuth, notImplemented);
+router.post("/", requireAuth, notImplemented);
+router.get("/:id", requireAuth, notImplemented);
+router.patch("/:id", requireAuth, notImplemented);
+router.delete("/:id", requireAuth, notImplemented);
 
 export default router;

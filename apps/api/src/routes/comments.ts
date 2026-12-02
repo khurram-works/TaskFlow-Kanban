@@ -4,9 +4,7 @@ import { notImplemented } from "../middleware/errorHandler.js";
 
 const router = Router();
 
-router.use(requireAuth);
-
-router.post("/tasks/:taskId/comments", notImplemented);
-router.get("/tasks/:taskId/comments", notImplemented);
+router.post("/tasks/:taskId/comments", requireAuth, notImplemented);
+router.get("/tasks/:taskId/comments", requireAuth, notImplemented);
 
 export default router;

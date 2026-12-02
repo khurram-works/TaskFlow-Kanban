@@ -4,7 +4,7 @@ import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import { config } from "./config.js";
-import { errorHandler } from "./middleware/errorHandler.js";
+import { ApiError, errorHandler } from "./middleware/errorHandler.js";
 import authRoutes from "./routes/auth.js";
 import sprintsRoutes from "./routes/sprints.js";
 import tasksRoutes from "./routes/tasks.js";
@@ -43,6 +43,9 @@ export function createApp() {
   v1.use(tasksRoutes);
   v1.use(checklistRoutes);
   v1.use(commentsRoutes);
+  v1.use((_req, _res, next) => {
+    next(new ApiError(404, "Not Found", "Route not found"));
+  });
 
   app.use("/api/v1", v1);
   app.use(errorHandler);
