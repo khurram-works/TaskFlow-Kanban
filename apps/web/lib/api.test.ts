@@ -88,6 +88,23 @@ test("one refresh replays the original method, body, headers and signal exactly 
   assert.equal(calls.length, 3);
 });
 
+test("opted-out requests wait for credentials and return a 401 without automatic replay", async () => {
+  const loginResponse = deferred<Response>();
+  const calls: string[] = [];
+  const client = createSessionCoordinator(async (path) => {
+    calls.push(path);
+    return path === loginPath ? loginResponse.promise : response(401);
+  });
+  const login = client.submitCredentials({ mode: "login", ...credentials });
+  const create = client.authenticatedApiFetch(sprints, { method: "POST", body: "{}" }, { replayOnUnauthorized: false });
+  await setImmediate();
+  assert.deepEqual(calls, [loginPath]);
+  loginResponse.resolve(response(200));
+  await login;
+  assert.equal((await create).status, 401);
+  assert.deepEqual(calls, [loginPath, sprints]);
+});
+
 test("concurrent and late 401 responses share one refresh", { timeout: 2000 }, async () => {
   const refreshStarted = deferred<void>();
   const refreshResponse = deferred<Response>();

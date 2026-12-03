@@ -256,6 +256,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - Use `useQuery` for reading, `useMutation` for writes.  
    - Global UI state: toast notifications, loading overlay.
    - **Alignment note.** SPEC.md allows SWR or React Query, and the web manifest declares SWR. For auth endpoints, SPEC.md calls for server components to fetch with `cache: 'no-store'`.
+   - **Complete.** Added a session-scoped SWR sprint list and create flow with shared toast and loading feedback. Verified one initial guard GET, focus and reconnect revalidation, Retry, cache isolation, optimistic creation and rollback, and the recheck and confirmation gate for uncertain writes. The 33 web API and sprint-state unit tests and all 17 Chrome scenarios passed, including the eight App Router authentication regressions. Browser scenarios used a stub API. Web TypeScript, lint, the production build, `git diff --check`, and `git diff --cached --check` passed. [Web API tests](apps/web/lib/api.test.ts), [sprint-state unit tests](apps/web/lib/sprint-state.test.ts), [browser tests](apps/web/test/app-router.browser.test.mjs)
 
 3. **Component Structure**  
    | Component | Responsibility |

@@ -137,7 +137,11 @@ export function createSessionCoordinator(
     return waitFor(submission, signal);
   }
 
-  async function authenticatedApiFetch(path: string, init?: RequestInit): Promise<Response> {
+  async function authenticatedApiFetch(
+    path: string,
+    init?: RequestInit,
+    options?: { replayOnUnauthorized?: boolean },
+  ): Promise<Response> {
     const pathname = new URL(apiUrl(path), "http://localhost").pathname;
     const headers = new Headers(init?.headers);
     if (/^\/api\/v1\/auth(?:\/|$)/i.test(pathname) || headers.has("Authorization")) {
@@ -161,7 +165,7 @@ export function createSessionCoordinator(
     try {
       const response = await transport(path, request);
       assertCurrent();
-      if (response.status !== 401) return response;
+      if (response.status !== 401 || options?.replayOnUnauthorized === false) return response;
 
       // A peer may already have refreshed while this request was in flight.
       const newerResult = completedRefresh !== refreshAtDispatch ? completedRefresh : undefined;

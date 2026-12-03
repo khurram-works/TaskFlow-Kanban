@@ -84,7 +84,7 @@ async function stop(child) {
   }
 }
 
-test("production App Router authentication regressions", { timeout: 60_000 }, async (t) => {
+test("production App Router authentication and sprint state", { timeout: 90_000 }, async (t) => {
   const executable = await chromePath();
   const web = spawn(process.execPath, [require.resolve("next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "--port", "0"], {
     cwd: webDirectory, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
@@ -186,6 +186,55 @@ test("production App Router authentication regressions", { timeout: 60_000 }, as
     const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", { source });
     context.after(() => send("Page.removeScriptToEvaluateOnNewDocument", { identifier }));
   };
+
+  const sprintForm = "document.querySelector('form[aria-labelledby=create-sprint-label]')";
+  const sprintPath = "/api/v1/sprints";
+  const sprintInput = { name: "Created sprint", start_date: "2028-02-28", end_date: "2028-03-03" };
+  const existingSprint = {
+    id: "fecabac6-7706-4321-9f54-2df5b755d9df", name: "Existing sprint",
+    start_date: "2028-02-01T00:00:00.000Z", end_date: "2028-02-07T00:00:00.000Z",
+  };
+  const createdSprint = {
+    id: "1fd89a1e-c7ba-46bb-90a3-e7060ee13e41", name: sprintInput.name,
+    start_date: `${sprintInput.start_date}T00:00:00.000Z`, end_date: `${sprintInput.end_date}T00:00:00.000Z`,
+  };
+  const listOf = (...sprints) => sprints.map((sprint) => ({ sprint }));
+  const listed = (name) => `Array.from(document.querySelectorAll('[aria-label="Sprint list"] li')).some(row => row.textContent.includes(${JSON.stringify(name)}))`;
+  const clickButton = (label) => evaluate(`Array.from(document.querySelectorAll('button')).find(button => button.getClientRects().length && button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+  const createDisabled = () => evaluate(`(${sprintForm}).querySelector('button').disabled || (${sprintForm}).querySelector('button').matches(':disabled')`);
+  const submitSprint = (values = sprintInput) => evaluate(`(() => {
+    const form = ${sprintForm};
+    for (const [key, value] of Object.entries(${JSON.stringify(values)})) form.elements.namedItem(key).value = value;
+    form.requestSubmit();
+  })()`);
+  const requests = () => evaluate("window.sprintProbe.calls");
+  const settleSprint = (index, status, body) => evaluate(`window.sprintProbe.pending[${index}].resolve(${status}, ${JSON.stringify(body)})`);
+  const observedGet = { method: "GET", path: sprintPath };
+  const observedPost = { method: "POST", path: sprintPath, body: sprintInput };
+
+  const installSprintProbe = (context, steps) => installProbe(context, `(() => {
+    const nativeFetch = window.fetch.bind(window);
+    const probe = window.sprintProbe = { calls: [], pending: {} };
+    const steps = ${JSON.stringify(steps)};
+    const json = (status, body) => Response.json(body, { status });
+    window.fetch = (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : input, location.href).pathname;
+      if (path !== '/api/v1/sprints' && path !== '/api/v1/auth/refresh') return nativeFetch(input, init);
+      const method = init.method ?? 'GET';
+      const index = probe.calls.push({ method, path, ...(method === 'POST' ? { body: JSON.parse(init.body) } : {}) }) - 1;
+      const step = steps[index];
+      if (step === 'deferred') {
+        return new Promise((resolve, reject) => {
+          probe.pending[index] = {
+            signal: init.signal,
+            resolve: (status, body) => resolve(json(status, body)),
+            reject: () => reject(new TypeError('Fixture network failure')),
+          };
+        });
+      }
+      return Promise.resolve(json(step?.[0] ?? 500, step?.[1] ?? {}));
+    };
+  })()`);
 
   // Observe removal or hiding synchronously inside React's DOM mutation. A
   // passive cleanup can run before a browser command sees the destination page.
@@ -449,5 +498,161 @@ test("production App Router authentication regressions", { timeout: 60_000 }, as
     assert.deepEqual(await evaluate("window.sprintRetry.signals.map(signal => signal.aborted)"), [true, false]);
     assert.equal(await evaluate("Boolean(document.querySelector('[role=alert]'))"), false);
   });
+
+  for (const event of ["focus", "online"]) {
+    await t.test(`the seeded sprint list makes one initial GET and revalidates on ${event}`, async (t) => {
+      await installSprintProbe(t, [[200, listOf(existingSprint)], [200, listOf(createdSprint)]]);
+      await go("/sprints", listed(existingSprint.name));
+      await evaluate(afterPaint);
+      assert.deepEqual(await requests(), [observedGet]);
+      await evaluate(`(() => {
+        // Advance past SWR's focus throttle without waiting for wall-clock time.
+        const now = Date.now;
+        Date.now = () => now() + 6000;
+        window.dispatchEvent(new Event(${JSON.stringify(event)}));
+      })()`);
+      await waitFor(() => evaluate(listed(createdSprint.name)), `sprint list revalidation on ${event}`);
+      assert.deepEqual(await requests(), [observedGet, observedGet]);
+      assert.equal(await evaluate(listed(existingSprint.name)), false);
+    });
+  }
+
+  await t.test("a list permission rejection hides the seeded rows", async (t) => {
+    await installSprintProbe(t, [[200, listOf(existingSprint)], [403, {}]]);
+    await go("/sprints", listed(existingSprint.name));
+    await evaluate("window.dispatchEvent(new Event('online'))");
+    await waitFor(() => evaluate("document.body.textContent.includes('You do not have access to these sprints.')"), "access rejection to close the cache scope");
+    assert.equal(await evaluate(listed(existingSprint.name)), false);
+    assert.deepEqual(await requests(), [observedGet, observedGet]);
+  });
+
+  await t.test("Back waits for a fresh guard GET before mounting a new sprint cache", async (t) => {
+    await installSprintProbe(t, [[200, listOf(existingSprint)], "deferred"]);
+    await go("/sprints", listed(existingSprint.name));
+    await evaluate("window.next.router.push('/')");
+    await waitFor(() => evaluate("location.pathname === '/' && document.querySelector('h1')?.textContent === 'TaskFlow'"), "navigation away from the sprint list");
+    await evaluate("history.back()");
+    await waitFor(() => evaluate("location.pathname === '/sprints' && Boolean(window.sprintProbe.pending[1])"), "a new guard request on Back");
+    assert.equal(await evaluate(listed(existingSprint.name)), false);
+    await settleSprint(1, 200, listOf(createdSprint));
+    await waitFor(() => evaluate(listed(createdSprint.name)), "the restored route to seed its own cache");
+    assert.equal(await evaluate(listed(existingSprint.name)), false);
+    assert.deepEqual(await requests(), [observedGet, observedGet]);
+  });
+
+  await t.test("sprint creation keeps seeded rows and keeps a confirmed create when revalidation fails", async (t) => {
+    await installSprintProbe(t, [[200, listOf(existingSprint)], "deferred", [500, {}], [200, listOf(existingSprint, createdSprint)]]);
+    await go("/sprints", listed(existingSprint.name));
+    await submitSprint({ ...sprintInput, end_date: sprintInput.start_date });
+    await waitFor(() => evaluate("document.body.textContent.includes('End date must be after start date.')"), "inline date validation");
+    assert.deepEqual(await requests(), [observedGet]);
+    await submitSprint();
+    await waitFor(() => evaluate(`Boolean(window.sprintProbe.pending[1]) && ${listed(createdSprint.name)}`), "the optimistic sprint row");
+    assert.equal(await evaluate(listed(existingSprint.name)), true, "The optimistic mutation reads the seeded cache entry");
+    assert.equal(await evaluate(`Boolean(document.querySelector('a[href="/sprints/${createdSprint.id}"]'))`), false);
+    assert.equal(await evaluate("Array.from(document.querySelectorAll('[role=status]')).some(node => node.textContent === 'Creating sprint…' && getComputedStyle(node).pointerEvents === 'none')"), true);
+    assert.equal(await createDisabled(), true);
+    await evaluate(`(${sprintForm}).requestSubmit()`);
+    assert.deepEqual(await requests(), [observedGet, observedPost]);
+
+    await settleSprint(1, 201, { sprint: createdSprint });
+    await waitFor(() => evaluate("document.body.textContent.includes('Could not refresh the sprint list.')"), "a failed post-create GET");
+    assert.deepEqual(await requests(), [observedGet, observedPost, observedGet]);
+    assert.equal(await evaluate(`Boolean(document.querySelector('a[href="/sprints/${createdSprint.id}"]'))`), true);
+    assert.equal(await evaluate("document.body.textContent.includes('Sprint created.') && !document.body.textContent.includes('Creating sprint…')"), true);
+    assert.equal(await createDisabled(), false);
+    await clickButton("Retry");
+    await waitFor(() => evaluate("!document.body.textContent.includes('Could not refresh the sprint list.')"), "list Retry to succeed");
+    assert.deepEqual(await requests(), [observedGet, observedPost, observedGet, observedGet]);
+  });
+
+  await t.test("a confirmed create rejection rolls back and preserves the form", async (t) => {
+    await installSprintProbe(t, [[200, listOf(existingSprint)], "deferred"]);
+    await go("/sprints", listed(existingSprint.name));
+    await submitSprint();
+    await waitFor(() => evaluate(listed(createdSprint.name)), "the pending sprint");
+    await settleSprint(1, 400, { message: "Ignored server message" });
+    await waitFor(() => evaluate("document.body.textContent.includes('Check the sprint name and dates, then try again.')"), "the safe rejection notice");
+    assert.equal(await evaluate(listed(createdSprint.name)), false);
+    assert.equal(await evaluate(listed(existingSprint.name)), true);
+    assert.equal(await createDisabled(), false);
+    assert.equal(await evaluate(`(${sprintForm}).elements.namedItem('name').value`), sprintInput.name);
+    assert.equal(await evaluate("document.body.textContent.includes('Ignored server message')"), false);
+    assert.deepEqual(await requests(), [observedGet, observedPost]);
+  });
+
+  await t.test("an initial sprint POST 401 goes to login without refreshing or replaying", async (t) => {
+    await installSprintProbe(t, [[200, []], [401, {}]]);
+    await go("/sprints", "document.body.textContent.includes('No sprints yet.')");
+    await submitSprint();
+    await waitFor(() => evaluate("location.pathname === '/auth/login'"), "redirect after rejected sprint creation");
+    assert.deepEqual(await requests(), [observedGet, observedPost]);
+  });
+
+  await t.test("an uncertain create blocks new writes until a fresh recheck and explicit confirmation", async (t) => {
+    await installSprintProbe(t, [[200, listOf(existingSprint)], "deferred", [500, {}], [200, listOf(existingSprint)],
+      [201, { sprint: createdSprint }], [200, listOf(existingSprint, createdSprint)]]);
+    await go("/sprints", listed(existingSprint.name));
+    await submitSprint();
+    await waitFor(() => evaluate("Boolean(window.sprintProbe.pending[1])"), "the outgoing sprint request");
+    await evaluate("window.sprintProbe.pending[1].reject()");
+    await waitFor(() => evaluate("document.body.textContent.includes('Creation could not be confirmed.')"), "the uncertain write state");
+    assert.equal(await evaluate(listed(createdSprint.name)), false);
+    assert.equal(await createDisabled(), true);
+    assert.equal(await evaluate(`(${sprintForm}).elements.namedItem('name').value`), sprintInput.name);
+    await evaluate(`(${sprintForm}).requestSubmit()`);
+    assert.deepEqual(await requests(), [observedGet, observedPost]);
+
+    await clickButton("Recheck sprint list");
+    await waitFor(() => evaluate("document.body.textContent.includes('Could not recheck the sprint list.')"), "the failed recheck");
+    assert.equal(await createDisabled(), true);
+    await clickButton("Recheck sprint list");
+    await waitFor(() => evaluate("document.body.textContent.includes('A missing sprint does not prove the earlier request failed.')"), "the successful recheck warning");
+    assert.equal(await createDisabled(), true);
+    assert.deepEqual(await requests(), [observedGet, observedPost, observedGet, observedGet]);
+    await clickButton("Continue to a new attempt");
+    assert.equal(await createDisabled(), false);
+    assert.equal(await evaluate(`(${sprintForm}).elements.namedItem('name').value`), sprintInput.name);
+    assert.deepEqual(await requests(), [observedGet, observedPost, observedGet, observedGet]);
+    await submitSprint();
+    await waitFor(() => evaluate("window.sprintProbe.calls.length === 6 && document.body.textContent.includes('Sprint created.')"), "the explicit new create to succeed");
+    assert.deepEqual(await requests(), [observedGet, observedPost, observedGet, observedGet, observedPost, observedGet]);
+  });
+
+  await t.test("route cancellation clears loading and leaves an unsettled create locked across account activation", async (t) => {
+    const fresh = { ...existingSprint, name: "Other account sprint" };
+    await installSprintProbe(t, [[200, listOf(existingSprint)], "deferred", "deferred", [200, listOf(fresh)]]);
+    await go("/sprints", listed(existingSprint.name));
+    await submitSprint();
+    await waitFor(() => evaluate("Boolean(window.sprintProbe.pending[1]) && document.body.textContent.includes('Creating sprint…')"), "the in-flight create");
+    await evaluate("document.querySelector('nav[aria-label=Main] a[href=\"/\"]').click()");
+    await waitFor(() => evaluate("location.pathname === '/' && !document.body.textContent.includes('Creating sprint…')"), "navigation to clear the overlay");
+    assert.equal(await evaluate("window.sprintProbe.pending[1].signal.aborted"), true);
+
+    await evaluate("window.next.router.push('/auth/login')");
+    await waitFor(() => evaluate("location.pathname === '/auth/login' && Boolean(document.querySelector('form button:enabled'))"), "login after leaving sprints");
+    await submitCredentials({ ...fixtureCredentials, email: "other@example.invalid" });
+    await waitFor(() => evaluate("location.pathname === '/sprints' && Boolean(window.sprintProbe.pending[2])"), "new session guard to start");
+    assert.equal(await evaluate(listed(existingSprint.name)), false);
+    assert.equal(await evaluate("document.body.textContent.includes('Checking your session…')"), true);
+    await settleSprint(2, 200, listOf(fresh));
+    await waitFor(() => evaluate(listed(fresh.name)), "the fresh cache for the new activation");
+    assert.equal(await evaluate(listed(existingSprint.name)), false);
+    assert.equal(await createDisabled(), true);
+    assert.equal(await evaluate(`(${sprintForm}).elements.namedItem('name').value`), "");
+    assert.deepEqual(await requests(), [observedGet, observedPost, observedGet]);
+
+    await settleSprint(1, 201, { sprint: createdSprint });
+    await waitFor(() => evaluate("document.body.textContent.includes('Creation could not be confirmed.')"), "the canceled write to require reconciliation after settlement");
+    assert.equal(await evaluate(listed(createdSprint.name)), false);
+    assert.equal(await evaluate("document.body.textContent.includes('Sprint created.') || document.body.textContent.includes('Creating sprint…')"), false);
+    await clickButton("Recheck sprint list");
+    await waitFor(() => evaluate("document.body.textContent.includes('A missing sprint does not prove the earlier request failed.')"), "explicit recheck of the new scope");
+    assert.deepEqual(await requests(), [observedGet, observedPost, observedGet, observedGet]);
+    assert.equal(await createDisabled(), true);
+    await clickButton("Continue to a new attempt");
+    assert.equal(await createDisabled(), false);
+  });
+
   assert.ifError(interceptionError);
 });
