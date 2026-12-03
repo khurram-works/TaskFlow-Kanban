@@ -238,6 +238,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - Return `404` if sprint or task not found.  
    - Return `400` if trying to move task to invalid status.  
    - Prevent duplicate task titles within the same sprint.
+   - **Complete.** Verified HTTP 404 for missing sprint and task resources, HTTP 400 for an invalid task status, and HTTP 409 for duplicate titles on create and rename within a sprint. Concurrent duplicate creates returned one HTTP 201 and one HTTP 409. The API TypeScript check, all 39 API tests, and `git diff --check` passed with zero test failures or skips. The dedicated database `taskflow_migration_verify_20261201174638205` was up to date with `20261201174638_init` applied. No migrations ran, and all six fixture tables had zero rows before and after testing. [CRUD tests](apps/api/test/crud.test.ts)
 
 ---
 
