@@ -231,7 +231,8 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
 6. **Checklist Operations**  
    - Ensure checklist items belong to the task’s owner.  
    - Add `createdAt` and `updatedAt` timestamps.
-   - **Alignment note.** The documented checklist fields are `content` and `is_complete`. The tracked Prisma model includes checklist timestamps. Confirm what “task’s owner” means and which permissions apply to checklist changes.
+   - **Alignment note.** The documented checklist fields are `content` and `is_complete`. The tracked Prisma model includes checklist timestamps. Only the current task assignee or an `ADMIN` can change its checklist.
+   - **Complete.** Added checklist creation, completion, reopening, and deletion under the parent task. Verified strict validation, timestamps, task-detail visibility, cascade deletion, and cross-task isolation. The concurrent reassignment test confirmed that a checklist request waiting on the parent-task lock returned HTTP 403 after reassignment and wrote no item. The API TypeScript check, all 38 API tests, and `git diff --check` passed with zero test failures or skips. The dedicated database `taskflow_migration_verify_20261201174638205` was up to date with migration `20261201174638_init` applied. No migrations ran, and all six fixture tables had zero rows before and after testing. [CRUD tests](apps/api/test/crud.test.ts)
 
 7. **Edge‑Case Handling**  
    - Return `404` if sprint or task not found.  

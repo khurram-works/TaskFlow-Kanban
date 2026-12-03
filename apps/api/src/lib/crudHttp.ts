@@ -33,6 +33,9 @@ export const patchTaskBody = z.object({
   status: taskStatus,
 }).partial().strict().refine((input) => Object.keys(input).length > 0);
 
+export const createChecklistItemBody = z.object({ content: name }).strict();
+export const patchChecklistItemBody = z.object({ is_complete: z.boolean() }).strict();
+
 const positiveInteger = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().safe());
 const taskListQuery = z.object({
   status: taskStatus.optional(),
@@ -80,7 +83,7 @@ export function crudRoute(
 export function readBody<Schema extends z.ZodTypeAny>(
   req: Request,
   schema: Schema,
-  resource: "sprint" | "task",
+  resource: "sprint" | "task" | "checklist",
 ): z.output<Schema> {
   const result = schema.safeParse(req.body);
   if (!req.is("application/json") || !result.success) {
@@ -89,7 +92,7 @@ export function readBody<Schema extends z.ZodTypeAny>(
   return result.data;
 }
 
-export function readId(req: Request, parameter: "id" | "sprintId"): string {
+export function readId(req: Request, parameter: "id" | "sprintId" | "taskId" | "itemId"): string {
   const result = uuid.safeParse(req.params[parameter]);
   if (!result.success) throw new ApiError(400, "Bad Request", `Invalid ${parameter} UUID`);
   return result.data;
@@ -99,7 +102,7 @@ export function forbidden(): ApiError {
   return new ApiError(403, "Forbidden", "Insufficient permissions");
 }
 
-export function missing(resource: "Sprint" | "Task"): ApiError {
+export function missing(resource: "Sprint" | "Task" | "Checklist item"): ApiError {
   return new ApiError(404, "Not Found", `${resource} not found`);
 }
 

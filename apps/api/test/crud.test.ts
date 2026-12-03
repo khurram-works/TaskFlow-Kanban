@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { Prisma } from "@prisma/client";
+import { setTimeout as delay } from "node:timers/promises";
+import { Prisma, PrismaClient } from "@prisma/client";
 
 const database = "taskflow_migration_verify_20261201174638205";
 const migration = "20261201174638_init";
@@ -33,6 +34,14 @@ type Task = {
   created_at: string;
   updated_at: string;
 };
+type ChecklistItem = {
+  id: string;
+  task_id: string;
+  content: string;
+  is_complete: boolean;
+  created_at: string;
+  updated_at: string;
+};
 
 async function json<Body = Record<string, unknown>>(response: Response, status: number): Promise<Body> {
   assert.equal(response.status, status, response.url);
@@ -46,7 +55,8 @@ async function expectError(response: Response, status: number, error: string, me
 
 test("sprint and task CRUD with the dedicated PostgreSQL database", async (t) => {
   const connection = process.env.TASKFLOW_VERIFY_DATABASE_URL;
-  const target = URL.parse(connection ?? "");
+  assert.ok(connection, "The dedicated local verification database URL is required");
+  const target = URL.parse(connection);
   assert.ok(target && ["postgresql:", "postgres:"].includes(target.protocol) &&
     ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
     target.pathname === "/" + database && !target.searchParams.has("host") &&
@@ -114,11 +124,11 @@ test("sprint and task CRUD with the dedicated PostgreSQL database", async (t) =>
   assert.ok(address && typeof address === "object");
   const api = `http://127.0.0.1:${address.port}/api/v1`;
 
-  function request(method: string, path: string, actor?: Actor, body?: Record<string, unknown>) {
-    const headers: Record<string, string> = {};
-    if (actor) headers.Authorization = "Bearer " + actor.token;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    return fetch(api + path, { method, headers, body: JSON.stringify(body) });
+  function request(method: string, path: string, actor?: Actor, body?: unknown, init: RequestInit = {}) {
+    const headers = new Headers(init.headers);
+    if (actor) headers.set("Authorization", "Bearer " + actor.token);
+    if (body !== undefined) headers.set("Content-Type", "application/json");
+    return fetch(api + path, { ...init, method, headers, body: body === undefined ? init.body : JSON.stringify(body) });
   }
 
   async function signup(index: number, role: "MEMBER" | "MANAGER" | "ADMIN" = "MEMBER"): Promise<Actor> {
@@ -152,6 +162,13 @@ test("sprint and task CRUD with the dedicated PostgreSQL database", async (t) =>
   async function listTaskIds(path: string, actor: Actor): Promise<string[]> {
     const tasks = await json<{ task: Task }[]>(await request("GET", path, actor), 200);
     return tasks.map(({ task }) => task.id);
+  }
+
+  async function createChecklistItem(taskId: string, actor: Actor, content = "Checklist fixture") {
+    const { item } = await json<{ item: ChecklistItem }>(
+      await request("POST", `/tasks/${taskId}/checklist`, actor, { content }), 201,
+    );
+    return item;
   }
 
   const owner = await signup(0);
@@ -545,12 +562,253 @@ test("sprint and task CRUD with the dedicated PostgreSQL database", async (t) =>
     }
   });
 
-  await t.test("checklist and comment endpoints still return their authenticated placeholders", async () => {
-    for (const [method, path] of [
-      ["POST", "/checklist"], ["PATCH", "/checklist/" + randomUUID()], ["DELETE", "/checklist/" + randomUUID()],
-      ["GET", "/comments"], ["POST", "/comments"],
+  await t.test("assignee and admin can add, complete, reopen, and delete checklist items", async () => {
+    const task = await createTask(sprint, owner, { title: "Checklist lifecycle", assignee_id: assignee.id });
+    const detailPath = `/tasks/${task.id}`;
+    const item = await createChecklistItem(task.id, assignee, "  Publish release notes  ");
+    const itemPath = detailPath + "/checklist/" + item.id;
+    const saved = await prisma.checklistItem.findUniqueOrThrow({ where: { id: item.id } });
+    assert.deepEqual(item, {
+      id: saved.id,
+      task_id: task.id,
+      content: "Publish release notes",
+      is_complete: false,
+      created_at: saved.createdAt.toISOString(),
+      updated_at: saved.updatedAt.toISOString(),
+    });
+
+    for (const reader of [owner, assignee, admin]) {
+      const detail = await json<{ task: Task; checklist: ChecklistItem[] }>(await request("GET", detailPath, reader), 200);
+      assert.deepEqual(detail, { task, checklist: [item] });
+    }
+    await expectError(await request("GET", detailPath, outsider), 403, "Forbidden", "Insufficient permissions");
+
+    // Backdate the fixture so this check doesn't depend on clock resolution.
+    const oldUpdate = new Date("2020-01-01T00:00:00.000Z");
+    await prisma.checklistItem.update({ where: { id: item.id }, data: { updatedAt: oldUpdate } });
+    const { item: completed } = await json<{ item: ChecklistItem }>(
+      await request("PATCH", itemPath, admin, { is_complete: true }), 200,
+    );
+    const completedRow = await prisma.checklistItem.findUniqueOrThrow({ where: { id: item.id } });
+    assert.equal(completedRow.isComplete, true);
+    assert.ok(completedRow.updatedAt > oldUpdate);
+    assert.deepEqual(completed, { ...item, is_complete: true, updated_at: completedRow.updatedAt.toISOString() });
+
+    const { item: reopened } = await json<{ item: ChecklistItem }>(
+      await request("PATCH", itemPath, assignee, { is_complete: false }), 200,
+    );
+    assert.deepEqual(reopened, { ...completed, is_complete: false, updated_at: reopened.updated_at });
+    assert.ok(Date.parse(reopened.updated_at) >= Date.parse(completed.updated_at));
+    assert.equal((await prisma.checklistItem.findUniqueOrThrow({ where: { id: item.id } })).isComplete, false);
+    assert.deepEqual(await json(await request("DELETE", itemPath, assignee), 200), { message: "Checklist item deleted" });
+    await expectError(await request("DELETE", itemPath, assignee), 404, "Not Found", "Checklist item not found");
+    assert.deepEqual(await json(await request("GET", detailPath, assignee), 200), { task, checklist: [] });
+
+    const cascadeItem = await createChecklistItem(task.id, admin);
+    await json(await request("DELETE", detailPath, owner), 200);
+    assert.equal(await prisma.checklistItem.count({ where: { id: cascadeItem.id } }), 0);
+  });
+
+  await t.test("checklist mutations enforce assignment, parent permission, and cookie Origin", async () => {
+    const task = await createTask(sprint, owner, { title: "Checklist permissions", assignee_id: assignee.id });
+    const listPath = `/tasks/${task.id}/checklist`;
+    const item = await createChecklistItem(task.id, admin);
+    const itemPath = listPath + "/" + item.id;
+    const mutations = [
+      ["POST", listPath, { content: "Denied checklist content" }],
+      ["PATCH", itemPath, { is_complete: true }],
+      ["DELETE", itemPath, undefined],
+    ] as const;
+
+    for (const [method, path, body] of mutations) {
+      for (const unauthorized of [owner, manager, outsider]) {
+        await expectError(await request(method, path, unauthorized, body), 403, "Forbidden", "Insufficient permissions");
+      }
+      await expectError(await request(method, path, undefined, body), 401, "Unauthorized", "Missing or expired token");
+    }
+    const missingItemPath = listPath + "/" + randomUUID();
+    await expectError(await request("PATCH", missingItemPath, owner, { is_complete: true }), 403, "Forbidden",
+      "Insufficient permissions");
+    await expectError(await request("DELETE", missingItemPath, owner), 403, "Forbidden", "Insufficient permissions");
+    assert.equal(await prisma.checklistItem.count({ where: { taskId: task.id } }), 1);
+    assert.equal((await prisma.checklistItem.findUniqueOrThrow({ where: { id: item.id } })).isComplete, false);
+
+    const cookie = { Cookie: "access_token=" + assignee.token };
+    const body = { content: "Checklist from trusted origin" };
+    for (const headers of [cookie, { ...cookie, Origin: "http://127.0.0.1:3001" }]) {
+      await expectError(await request("POST", listPath, undefined, body, { headers }), 403, "Forbidden",
+        "Request origin is not allowed");
+    }
+    await json(await request("POST", listPath, undefined, body, { headers: { ...cookie, Origin: origin } }), 201);
+
+    const unassigned = await createTask(sprint, owner, { title: "Unassigned checklist" });
+    const unassignedPath = `/tasks/${unassigned.id}/checklist`;
+    const adminItem = await createChecklistItem(unassigned.id, admin);
+    const adminItemPath = unassignedPath + "/" + adminItem.id;
+    await expectError(await request("POST", unassignedPath, owner, body), 403, "Forbidden", "Insufficient permissions");
+    await expectError(await request("PATCH", adminItemPath, owner, { is_complete: true }), 403, "Forbidden",
+      "Insufficient permissions");
+    await expectError(await request("DELETE", adminItemPath, owner), 403, "Forbidden", "Insufficient permissions");
+    const { item: adminUpdated } = await json<{ item: ChecklistItem }>(
+      await request("PATCH", adminItemPath, admin, { is_complete: true }), 200,
+    );
+    assert.equal(adminUpdated.is_complete, true);
+    assert.deepEqual(await json(await request("DELETE", adminItemPath, admin), 200),
+      { message: "Checklist item deleted" });
+  });
+
+  await t.test("checklist mutations reject invalid input and scope items to the requested task", async () => {
+    const task = await createTask(sprint, owner, { title: "Checklist validation", assignee_id: assignee.id });
+    const otherTask = await createTask(sprint, owner, { title: "Checklist cross-task fixture", assignee_id: assignee.id });
+    const path = `/tasks/${task.id}/checklist`;
+    const item = await createChecklistItem(task.id, assignee);
+    const otherItem = await createChecklistItem(otherTask.id, assignee);
+    const itemPath = path + "/" + item.id;
+    const postBody = { content: "Valid checklist content" };
+    const patchBody = { is_complete: true };
+
+    for (const body of [
+      {}, [], { content: null }, { content: 1 }, { content: "" }, { content: " \t\n " },
+      { content: "bad\0content" }, { ...postBody, is_complete: true }, { ...postBody, task_id: otherTask.id },
     ]) {
-      await expectError(await request(method, taskPath + path, admin), 501,
+      await expectError(await request("POST", path, assignee, body), 400, "Bad Request", "Invalid checklist request body");
+    }
+    for (const body of [
+      {}, { is_complete: null }, { is_complete: "true" }, { is_complete: 1 }, { ...patchBody, content: "Extra" },
+    ]) {
+      await expectError(await request("PATCH", itemPath, assignee, body), 400, "Bad Request",
+        "Invalid checklist request body");
+    }
+    await expectError(await request("POST", path, assignee, undefined, {
+      headers: { "Content-Type": "text/plain" }, body: JSON.stringify(postBody),
+    }), 400, "Bad Request", "Invalid checklist request body");
+
+    const invalidTask = "/tasks/bad-uuid/checklist";
+    const missingTask = `/tasks/${randomUUID()}/checklist`;
+    for (const [method, suffix, body] of [["POST", "", postBody], ["PATCH", "/" + item.id, patchBody],
+      ["DELETE", "/" + item.id, undefined]] as const) {
+      await expectError(await request(method, invalidTask + suffix, assignee, body), 400, "Bad Request",
+        "Invalid taskId UUID");
+      await expectError(await request(method, missingTask + suffix, assignee, body), 404, "Not Found", "Task not found");
+    }
+    for (const [method, body] of [["PATCH", patchBody], ["DELETE", undefined]] as const) {
+      await expectError(await request(method, path + "/bad-uuid", assignee, body), 400, "Bad Request",
+        "Invalid itemId UUID");
+      for (const id of [randomUUID(), otherItem.id]) {
+        await expectError(await request(method, path + "/" + id, assignee, body), 404, "Not Found",
+          "Checklist item not found");
+      }
+    }
+    const row = await prisma.checklistItem.findUniqueOrThrow({ where: { id: otherItem.id } });
+    assert.equal(row.taskId, otherTask.id);
+    assert.equal(row.isComplete, false);
+    assert.equal(await prisma.checklistItem.count({ where: { taskId: task.id } }), 1);
+    assert.equal((await prisma.checklistItem.findUniqueOrThrow({ where: { id: item.id } })).isComplete, false);
+  });
+
+  await t.test("a blocked checklist mutation rechecks the assignee after concurrent reassignment", async () => {
+    const task = await createTask(sprint, owner, { title: "Checklist reassignment", assignee_id: assignee.id });
+    const path = `/tasks/${task.id}/checklist`;
+    // Separate clients keep the test independent of the API client's pool size.
+    const blocker = new PrismaClient({ datasourceUrl: connection });
+    const observer = new PrismaClient({ datasourceUrl: connection });
+    const controller = new AbortController();
+    let pending: Promise<{ response: Response } | { error: unknown }> | undefined;
+    try {
+      for (const client of [blocker, observer]) {
+        const [identity] = await client.$queryRaw<{ name: string }[]>`SELECT current_database() AS name`;
+        assert.equal(identity.name, database);
+      }
+      await blocker.$transaction(async (tx) => {
+        const [{ pid: blockingPid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+        await tx.task.update({ where: { id: task.id }, data: { assigneeId: manager.id } });
+        pending = request("POST", path, assignee, { content: "Former assignee must not add this" }, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
+        }).then((response) => ({ response }), (error: unknown) => ({ error }));
+
+        const deadline = performance.now() + 3_000;
+        while (performance.now() < deadline) {
+          const [row] = await observer.$queryRaw<{ blocked: boolean }[]>`
+            SELECT EXISTS (
+              SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND wait_event_type = 'Lock'
+                AND ${blockingPid}::int = ANY(pg_blocking_pids(pid))
+            ) AS blocked
+          `;
+          if (row.blocked) return;
+          await delay(25);
+        }
+        assert.fail("The checklist request never waited on the reassignment transaction");
+      }, { timeout: 10_000 });
+
+      assert.ok(pending);
+      const result = await pending;
+      if ("error" in result) throw result.error;
+      await expectError(result.response, 403, "Forbidden", "Insufficient permissions");
+      assert.equal((await prisma.task.findUniqueOrThrow({ where: { id: task.id } })).assigneeId, manager.id);
+      assert.equal(await prisma.checklistItem.count({ where: { taskId: task.id } }), 0);
+      await createChecklistItem(task.id, manager);
+    } finally {
+      controller.abort();
+      await pending;
+      await Promise.all([blocker.$disconnect(), observer.$disconnect()]);
+    }
+  });
+
+  await t.test("a blocked checklist update returns 404 after concurrent parent task deletion", async () => {
+    const task = await createTask(sprint, owner, { title: "Checklist parent deletion", assignee_id: assignee.id });
+    const item = await createChecklistItem(task.id, assignee);
+    const path = `/tasks/${task.id}/checklist/${item.id}`;
+    const blocker = new PrismaClient({ datasourceUrl: connection });
+    const observer = new PrismaClient({ datasourceUrl: connection });
+    const controller = new AbortController();
+    let pending: Promise<{ response: Response } | { error: unknown }> | undefined;
+    try {
+      for (const client of [blocker, observer]) {
+        const [identity] = await client.$queryRaw<{ name: string }[]>`SELECT current_database() AS name`;
+        assert.equal(identity.name, database);
+      }
+      await blocker.$transaction(async (tx) => {
+        const [{ pid: blockingPid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+        await tx.task.delete({ where: { id: task.id } });
+        pending = request("PATCH", path, assignee, { is_complete: true }, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
+        }).then((response) => ({ response }), (error: unknown) => ({ error }));
+
+        const deadline = performance.now() + 3_000;
+        while (performance.now() < deadline) {
+          const [row] = await observer.$queryRaw<{ blocked: boolean }[]>`
+            SELECT EXISTS (
+              SELECT 1 FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND wait_event_type = 'Lock'
+                AND strpos(query, 'FOR SHARE') > 0
+                AND ${blockingPid}::int = ANY(pg_blocking_pids(pid))
+            ) AS blocked
+          `;
+          if (row.blocked) return;
+          await delay(25);
+        }
+        assert.fail("The checklist request never waited on the parent task deletion");
+      }, { timeout: 10_000 });
+
+      assert.ok(pending);
+      const result = await pending;
+      if ("error" in result) throw result.error;
+      await expectError(result.response, 404, "Not Found", "Task not found");
+      assert.equal(await prisma.task.count({ where: { id: task.id } }), 0);
+      assert.equal(await prisma.checklistItem.count({ where: { taskId: task.id } }), 0);
+    } finally {
+      controller.abort();
+      await pending;
+      await Promise.all([blocker.$disconnect(), observer.$disconnect()]);
+    }
+  });
+
+  await t.test("comment endpoints still return their authenticated placeholders", async () => {
+    for (const method of ["GET", "POST"]) {
+      await expectError(await request(method, taskPath + "/comments", admin), 501,
         "Not Implemented", "Endpoint stub — not yet implemented");
     }
   });
