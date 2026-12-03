@@ -8,6 +8,8 @@ import { unauthorizedToken } from "./authHttp.js";
 const uuid = z.string().uuid();
 const text = z.string().refine((value) => !value.includes("\0"));
 const name = z.string().trim().min(1).pipe(text);
+const taskStatus = z.enum(["TODO", "IN_PROGRESS", "DONE"]);
+const taskPriority = z.enum(["LOW", "MEDIUM", "HIGH"]);
 const date = z.union([z.string().date(), z.string().datetime({ offset: true })])
   .transform((value) => new Date(value))
   .refine((value) => Number.isFinite(value.getTime()));
@@ -21,15 +23,46 @@ export const sprintBody = z.object({
 const taskFields = {
   title: name,
   description: text.nullable(),
-  priority: z.enum(["LOW", "MEDIUM", "HIGH"]),
+  priority: taskPriority,
   assignee_id: uuid.nullable(),
 };
 
 export const createTaskBody = z.object(taskFields).strict();
 export const patchTaskBody = z.object({
   ...taskFields,
-  status: z.enum(["TODO", "IN_PROGRESS", "DONE"]),
+  status: taskStatus,
 }).partial().strict().refine((input) => Object.keys(input).length > 0);
+
+const positiveInteger = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().safe());
+const taskListQuery = z.object({
+  status: taskStatus.optional(),
+  priority: taskPriority.optional(),
+  assignee: uuid.optional(),
+  page: positiveInteger.optional(),
+  pageSize: positiveInteger.pipe(z.number().max(100)).optional(),
+}).strict();
+
+export function readTaskListQuery(req: Request) {
+  // Keep every occurrence of each key for validation before Express's query parser can combine them.
+  const queryStart = req.originalUrl.indexOf("?");
+  const parameters = new URLSearchParams(queryStart === -1 ? "" : req.originalUrl.slice(queryStart + 1));
+  const values = Object.fromEntries(parameters);
+  const parsed = taskListQuery.safeParse(values);
+  if (!parsed.success || parameters.size !== Object.keys(values).length) {
+    throw new ApiError(400, "Bad Request", "Invalid task list query");
+  }
+
+  const { status, priority, assignee, page, pageSize } = parsed.data;
+  const take = pageSize ?? 20;
+  const skip = ((page ?? 1) - 1) * take;
+  if (skip > 2_147_483_647) {
+    throw new ApiError(400, "Bad Request", "Invalid task list query");
+  }
+  return {
+    filters: { status, priority, assigneeId: assignee },
+    pagination: page === undefined && pageSize === undefined ? undefined : { skip, take },
+  };
+}
 
 export function crudRoute(
   handler: (req: Request, res: Response, actor: AuthUser) => Promise<void>,

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import {
   createTaskBody, crudRoute, databaseConstraint, forbidden, matchesConstraint, missing,
-  patchTaskBody, readBody, readId, serializeChecklistItem, serializeTask, visibleSprints, visibleTasks,
+  patchTaskBody, readBody, readId, readTaskListQuery, serializeChecklistItem, serializeTask, visibleSprints, visibleTasks,
 } from "../lib/crudHttp.js";
 import { prisma } from "../lib/prisma.js";
 import { requireAuth } from "../middleware/auth.js";
@@ -32,9 +32,16 @@ function taskWriteError(error: unknown, creating = false): never {
 
 router.get("/sprints/:sprintId/tasks", requireAuth, crudRoute(async (req, res, actor) => {
   const id = readId(req, "sprintId");
+  const { filters, pagination } = readTaskListQuery(req);
   const sprint = await prisma.sprint.findFirst({
     where: { id, ...visibleSprints(actor) },
-    select: { tasks: { where: visibleTasks(actor) } },
+    select: {
+      tasks: {
+        where: { AND: [visibleTasks(actor), filters] },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        ...pagination,
+      },
+    },
   });
   if (!sprint) {
     const exists = await prisma.sprint.findUnique({ where: { id }, select: { id: true } });

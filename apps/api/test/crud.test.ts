@@ -149,6 +149,11 @@ test("sprint and task CRUD with the dedicated PostgreSQL database", async (t) =>
     return task;
   }
 
+  async function listTaskIds(path: string, actor: Actor): Promise<string[]> {
+    const tasks = await json<{ task: Task }[]>(await request("GET", path, actor), 200);
+    return tasks.map(({ task }) => task.id);
+  }
+
   const owner = await signup(0);
   const assignee = await signup(1);
   const outsider = await signup(2);
@@ -339,6 +344,109 @@ test("sprint and task CRUD with the dedicated PostgreSQL database", async (t) =>
     ]);
     assert.deepEqual(results.map(({ status }) => status).sort(), [201, 409]);
     await expectError(results.find(({ status }) => status === 409)!, 409, "Conflict", conflict);
+  });
+
+  await t.test("task list filters combine within the sprint and preserve caller visibility", async () => {
+    const filterSprint = await createSprint(owner, "Filter fixture");
+    const siblingSprint = await createSprint(owner, "Other filter fixture");
+    const path = `/sprints/${filterSprint.id}/tasks`;
+    assert.deepEqual(await listTaskIds(path + "?status=DONE&page=1", owner), []);
+
+    const ownDone = randomUUID();
+    const ownTodo = randomUUID();
+    const ownLow = randomUUID();
+    const otherDone = randomUUID();
+    const unassigned = randomUUID();
+    await prisma.task.createMany({
+      data: [
+        { id: ownDone, title: "Own done", status: "DONE", priority: "HIGH", assigneeId: assignee.id },
+        { id: ownTodo, title: "Own todo", status: "TODO", priority: "HIGH", assigneeId: assignee.id },
+        { id: ownLow, title: "Own low priority", status: "DONE", priority: "LOW", assigneeId: assignee.id },
+        { id: otherDone, title: "Other done", status: "DONE", priority: "HIGH", assigneeId: manager.id },
+        { id: unassigned, title: "Unassigned todo", status: "TODO", priority: "HIGH" },
+        {
+          title: "Done in another sprint", status: "DONE", priority: "HIGH",
+          assigneeId: assignee.id, sprintId: siblingSprint.id,
+        },
+      ].map((task) => ({ sprintId: filterSprint.id, createdBy: owner.id, ...task })),
+    });
+
+    assert.deepEqual((await listTaskIds(path + "?status=DONE", owner)).sort(), [ownDone, ownLow, otherDone].sort());
+    assert.deepEqual((await listTaskIds(path + "?priority=HIGH", owner)).sort(),
+      [ownDone, ownTodo, otherDone, unassigned].sort());
+    assert.deepEqual((await listTaskIds(path + "?assignee=" + assignee.id, owner)).sort(),
+      [ownDone, ownTodo, ownLow].sort());
+    assert.deepEqual(await listTaskIds(path + "?status=DONE&priority=HIGH&assignee=" + assignee.id, owner), [ownDone]);
+    assert.deepEqual(await listTaskIds(path + "?assignee=" + randomUUID(), owner), []);
+
+    const doneHigh = path + "?status=DONE&priority=HIGH";
+    const otherAssigneePage = doneHigh + "&assignee=" + manager.id + "&pageSize=1";
+    assert.deepEqual(await listTaskIds(doneHigh, assignee), [ownDone]);
+    assert.deepEqual(await listTaskIds(otherAssigneePage, assignee), []);
+    assert.deepEqual(await listTaskIds(otherAssigneePage, owner), [otherDone]);
+    assert.deepEqual(await listTaskIds(otherAssigneePage, admin), [otherDone]);
+    assert.deepEqual(await listTaskIds(doneHigh, manager), [otherDone]);
+    await expectError(await request("GET", otherAssigneePage, outsider), 403, "Forbidden", "Insufficient permissions");
+    await expectError(await request("GET", otherAssigneePage), 401, "Unauthorized", "Missing or expired token");
+    await expectError(await request("GET", `/sprints/${randomUUID()}/tasks?status=DONE`, owner), 404,
+      "Not Found", "Sprint not found");
+  });
+
+  await t.test("task list rejects invalid, repeated, and unknown query parameters", async () => {
+    for (const query of [
+      "status=", "status=done", "status=IN_REVIEW", "status=TODO&status=TODO",
+      "status%5B%5D=TODO", "priority=high", "priority=URGENT", "priority%5Bvalue%5D=HIGH",
+      "assignee=null", "assignee=invalid", "assignee=",
+      "page=", "page=0", "page=-1", "page=01", "page=1.0", "page=1e2",
+      "page=%2B1", "page=%201", "page=1%0A", "page=1&%70age=2", "page=9007199254740993",
+      "page=2147483649&pageSize=1", "pageSize=0", "pageSize=101", "pageSize=2&pageSize=2",
+      "pageSize%5B%5D=5", "search=task", "sort=created_at", "unknown=1", "__proto__=ignored",
+    ]) {
+      await expectError(await request("GET", nestedPath + "?" + query, owner), 400, "Bad Request",
+        "Invalid task list query");
+    }
+  });
+
+  await t.test("task list pagination is opt-in and runs after filtering, visibility, and stable ordering", async () => {
+    const pagedSprint = await createSprint(owner, "Pagination fixture");
+    const path = `/sprints/${pagedSprint.id}/tasks`;
+    const fixture = { sprintId: pagedSprint.id, createdBy: owner.id, assigneeId: assignee.id };
+    const baseTime = Date.UTC(2026, 0, 1);
+    const ids = Array.from({ length: 23 }, () => randomUUID()).sort().reverse();
+    const matching = ids.map((id, index) => ({
+      ...fixture,
+      id,
+      title: "Matching task " + index,
+      status: "DONE",
+      createdAt: new Date(baseTime + Math.floor(index / 2) * 1000),
+    }));
+    const visibleNonmatch = randomUUID();
+    await prisma.task.createMany({
+      data: [
+        ...matching,
+        {
+          ...fixture, id: visibleNonmatch, title: "Visible but not done", status: "TODO",
+          createdAt: new Date(baseTime - 1000),
+        },
+        {
+          ...fixture, assigneeId: manager.id, title: "Done but not visible", status: "DONE",
+          createdAt: new Date(baseTime - 1000),
+        },
+      ],
+    });
+
+    const expectedIds = matching
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
+      .map(({ id }) => id);
+    const filtered = path + "?status=DONE";
+    assert.deepEqual(await listTaskIds(path, assignee), [visibleNonmatch, ...expectedIds]);
+    assert.deepEqual(await listTaskIds(filtered, assignee), expectedIds);
+    assert.deepEqual(await listTaskIds(filtered + "&page=1", assignee), expectedIds.slice(0, 20));
+    assert.deepEqual(await listTaskIds(filtered + "&page=2", assignee), expectedIds.slice(20));
+    assert.deepEqual(await listTaskIds(filtered + "&pageSize=2", assignee), expectedIds.slice(0, 2));
+    assert.deepEqual(await listTaskIds(filtered + "&page=2&pageSize=2", assignee), expectedIds.slice(2, 4));
+    assert.deepEqual(await listTaskIds(filtered + "&pageSize=100", assignee), expectedIds);
+    assert.deepEqual(await listTaskIds(filtered + "&page=3", assignee), []);
   });
 
   await t.test("sprint deletion is restricted and task deletion cascades to checklist items and comments", async () => {

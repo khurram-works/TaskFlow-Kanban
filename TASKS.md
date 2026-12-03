@@ -225,7 +225,8 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
 5. **Filtering & Pagination**  
    - Accept query parameters `page`, `pageSize`, `status`, `priority`, `search`.  
    - Implement server‑side pagination; default `pageSize=20`.
-   - **Alignment note.** SPEC.md §4 specifies sprint-scoped task filtering by `status`, `priority`, and `assignee`. The contracts for free-text search and pagination await confirmation.
+   - **Alignment note.** SPEC.md §4 specifies sprint-scoped task filtering by `status`, `priority`, and `assignee`. Pagination is opt-in through `page` or `pageSize` and preserves the array response. Free-text search remains deferred.
+   - **Complete.** Added strict query validation, visibility-scoped filters, deterministic ordering, and server-side pagination. The API TypeScript check and all 34 API tests passed with zero failures or skips. The tests verified that filters cannot expose another assignee's tasks and that unpaged requests return all 23 visible matching tasks. The dedicated database `taskflow_migration_verify_20261201174638205` was up to date with `20261201174638_init` applied. No migrations ran. All six fixture tables had zero rows before and after testing. `git diff --check` passed. [CRUD tests](apps/api/test/crud.test.ts)
 
 6. **Checklist Operations**  
    - Ensure checklist items belong to the task’s owner.  
