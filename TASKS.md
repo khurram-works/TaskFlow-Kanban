@@ -249,6 +249,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - `app/(app)/sprints/[sprintId]/page.tsx` – Kanban board.  
    - `app/api/auth/[...nextauth].ts` – NextAuth handler.
    - **Historical paths.** Follow SPEC.md §6 for the frontend layout and use the separate API for authentication. The checkout contains `app/auth/login/page.tsx`, `app/auth/signup/page.tsx`, and sprint page shells under `apps/web`.
+   - **Complete.** Connected the App Router auth forms and sprint route guard to the separate Express API. All 26 web API unit tests and 8 browser scenarios passed. The database-backed authentication suite passed all 10 tests with zero failures, skips, or cancellations. Read-only preflight verified the exact database `taskflow_migration_verify_20261201174638205` at `127.0.0.1:5432` with migration `20261201174638_init` applied. All six application tables returned to zero rows after testing. TypeScript checks, lint, the production build, `git diff --check`, and `git diff --cached --check` passed. The final read-only review found no confirmed defects or blocking concerns. [Web API tests](apps/web/lib/api.test.ts), [browser tests](apps/web/test/app-router.browser.test.mjs), [authentication tests](apps/api/test/auth.test.ts)
 
 2. **State Management**  
    - **React Query** (TanStack) for data fetching and caching.  
