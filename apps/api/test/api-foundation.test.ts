@@ -124,6 +124,15 @@ test("versioned API foundation", async (t) => {
       message: "Malformed JSON body",
     });
   });
+
+  await t.test("malformed encoded route parameters return a sanitized JSON 400", async () => {
+    for (const path of ["/tasks/%ZZ", "/sprints/%FF/tasks"]) {
+      await assertJson(await fetch(`${apiUrl}${path}`), 400, {
+        error: "Bad Request",
+        message: "Malformed route parameter",
+      }, path);
+    }
+  });
 });
 
 test("unexpected errors return the generic JSON 500", async (t) => {

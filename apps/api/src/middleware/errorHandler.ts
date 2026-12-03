@@ -38,6 +38,16 @@ export function errorHandler(
     return;
   }
 
+  // Express sets both status fields when route-parameter decoding fails.
+  if (
+    err instanceof URIError &&
+    "status" in err && err.status === 400 &&
+    "statusCode" in err && err.statusCode === 400
+  ) {
+    res.status(400).json({ error: "Bad Request", message: "Malformed route parameter" });
+    return;
+  }
+
   console.error(err);
   res.status(500).json({
     error: "Internal Server Error",

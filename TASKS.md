@@ -220,6 +220,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - Validate inputs with Zod schemas.  
    - Return HTTP status codes: `201` for create, `200` for success, `204` for delete.
    - **Alignment note.** SPEC.md §4 requires `{ message }` response bodies for the specified delete operations. The blanket `204` instruction is historical.
+   - **Complete.** Implemented the ten sprint and task CRUD endpoints. The API TypeScript check and `git diff --check` passed. API foundation (8), authentication (10), and CRUD (13) tests passed for a total of 31 with zero failures or skips. On the dedicated database `taskflow_migration_verify_20261201174638205`, migration `20261201174638_init` was already applied and the schema was up to date. Verification ran no migrations, and all six fixture tables had zero rows before and after testing. Malformed encoded task and sprint parameters returned sanitized HTTP 400 responses. Deleting a nonempty sprint returned HTTP 409 and preserved its tasks, and deleting an empty sprint succeeded. [API foundation tests](apps/api/test/api-foundation.test.ts), [authentication tests](apps/api/test/auth.test.ts), [CRUD tests](apps/api/test/crud.test.ts)
 
 5. **Filtering & Pagination**  
    - Accept query parameters `page`, `pageSize`, `status`, `priority`, `search`.  

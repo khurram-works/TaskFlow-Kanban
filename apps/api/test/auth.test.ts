@@ -243,8 +243,12 @@ test("Express JWT auth with a dedicated PostgreSQL database", async (t) => {
     const row = await rowFor(owner);
     assert.ok(row.tokenHash === createHash("sha256").update(owner.refresh).digest("hex"));
     assert.equal(row.expiresAt.getTime(), session.exp * 1000);
-    assert.equal((await request("/sprints", "GET", bearer(owner.access))).status, 501);
-    assert.equal((await request("/tasks/task-id", "GET", accessCookie(owner.access))).status, 501);
+    const sprints = await request("/sprints", "GET", bearer(owner.access));
+    assert.equal(sprints.status, 200);
+    assert.deepEqual(await sprints.json(), []);
+    const missingTask = await request("/tasks/" + randomUUID(), "GET", accessCookie(owner.access));
+    assert.equal(missingTask.status, 404);
+    assert.deepEqual(await missingTask.json(), { error: "Not Found", message: "Task not found" });
     for (const role of ["MEMBER", "MANAGER", "ADMIN", "MEMBER"]) {
       await prisma.user.update({ where: { id: userId }, data: { role } });
       const response = await fetch(identityUrl, { headers: bearer(owner.access) });
@@ -261,7 +265,7 @@ test("Express JWT auth with a dedicated PostgreSQL database", async (t) => {
     }
     const other = await readSession(await login(), 200);
     assert.equal((await request("/sprints", "GET", { ...bearer(other.access), ...accessCookie(owner.access) })).status, 401);
-    assert.equal((await request("/sprints", "GET", { ...bearer(owner.access), ...accessCookie(owner.access) })).status, 501);
+    assert.equal((await request("/sprints", "GET", { ...bearer(owner.access), ...accessCookie(owner.access) })).status, 200);
     await prisma.refreshToken.update({
       where: { id: claimsFor(other.refresh, "refresh").sid },
       data: { expiresAt: new Date(Date.now() - 1000) },
@@ -274,16 +278,21 @@ test("Express JWT auth with a dedicated PostgreSQL database", async (t) => {
     const cookie = accessCookie(owner.access);
     const explicit = bearer(owner.access);
     const untrustedOrigins = ["http://127.0.0.1:3001", "null"];
+    async function expectSprintValidation(headers: RequestHeaders) {
+      const response = await request("/sprints", "POST", headers);
+      expectNoCookies(response, 400);
+      assert.deepEqual(await response.json(), { error: "Bad Request", message: "Invalid sprint request body" });
+    }
     for (const headers of [cookie, { ...cookie, ...explicit }]) {
       expectNoCookies(await request("/sprints", "POST", headers), 403);
       for (const Origin of untrustedOrigins) {
         expectNoCookies(await request("/sprints", "POST", { ...headers, Origin }), 403);
       }
-      assert.equal((await request("/sprints", "POST", { ...headers, Origin: origin })).status, 501);
+      await expectSprintValidation({ ...headers, Origin: origin });
     }
-    assert.equal((await request("/sprints", "POST", explicit)).status, 501);
-    assert.equal((await request("/sprints", "POST", { ...explicit, Origin: origin })).status, 501);
-    assert.equal((await request("/sprints", "GET", cookie)).status, 501);
+    await expectSprintValidation(explicit);
+    await expectSprintValidation({ ...explicit, Origin: origin });
+    assert.equal((await request("/sprints", "GET", cookie)).status, 200);
     for (const Origin of untrustedOrigins) {
       expectNoCookies(await request("/sprints", "POST", { ...explicit, Origin }), 403);
       expectNoCookies(await signup(minimumEmail, password, { Origin }), 403);
@@ -368,7 +377,7 @@ test("Express JWT auth with a dedicated PostgreSQL database", async (t) => {
     assert.equal(row.expiresAt.getTime(), starting.exp * 1000);
     assert.ok(row.tokenHash === createHash("sha256").update(byBoth.refresh).digest("hex"));
     expectNoCookies(await refresh(owner.refresh), 401);
-    assert.equal((await request("/sprints", "GET", bearer(byBoth.access))).status, 501);
+    assert.equal((await request("/sprints", "GET", bearer(byBoth.access))).status, 200);
   });
 
   await t.test("logout covers the credential matrix and revokes only the identified session", async () => {
@@ -386,13 +395,13 @@ test("Express JWT auth with a dedicated PostgreSQL database", async (t) => {
     await expectLogout(await logout(refreshCookie(expiredToken(first.refresh, "refresh"))));
     await expectLogout(await logout(refreshCookie(alteredToken(first.refresh))));
     await expectLogout(await logout());
-    assert.equal((await request("/sprints", "GET", bearer(first.access))).status, 501);
-    assert.equal((await request("/sprints", "GET", bearer(second.access))).status, 501);
+    assert.equal((await request("/sprints", "GET", bearer(first.access))).status, 200);
+    assert.equal((await request("/sprints", "GET", bearer(second.access))).status, 200);
 
     await expectLogout(await logout({ ...refreshCookie(first.refresh), ...bearer(first.access) }));
     await expectRevoked(first);
     await expectLogout(await logout(refreshCookie(first.refresh)));
-    assert.equal((await request("/sprints", "GET", bearer(second.access))).status, 501);
+    assert.equal((await request("/sprints", "GET", bearer(second.access))).status, 200);
     await expectLogout(await logout(bearer(second.access)));
     await expectRevoked(second);
   });
@@ -403,7 +412,7 @@ test("Express JWT auth with a dedicated PostgreSQL database", async (t) => {
     assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 401]);
     const winner = await readSession(responses.find(({ status }) => status === 200)!, 200);
     expectNoCookies(responses.find(({ status }) => status === 401)!, 401);
-    assert.equal((await request("/sprints", "GET", bearer(winner.access))).status, 501);
+    assert.equal((await request("/sprints", "GET", bearer(winner.access))).status, 200);
     assert.equal(claimsFor(winner.refresh, "refresh").exp, claimsFor(current.refresh, "refresh").exp);
   });
 
