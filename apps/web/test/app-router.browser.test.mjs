@@ -70,7 +70,7 @@ async function connectDebugger(url, onEvent, signal) {
   });
   const evaluate = async (expression) => {
     const result = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value;
   };
   return { send, evaluate, close: () => socket.close() };
@@ -652,6 +652,383 @@ test("production App Router authentication and sprint state", { timeout: 90_000 
     assert.equal(await createDisabled(), true);
     await clickButton("Continue to a new attempt");
     assert.equal(await createDisabled(), false);
+  });
+
+  const secondSprint = { ...createdSprint, name: "Second sprint" };
+  const boardPath = `/sprints/${existingSprint.id}`;
+  const otherBoard = `/sprints/${secondSprint.id}`;
+  const taskList = `/api/v1${boardPath}/tasks`;
+  const assigneeId = "aef136cb-5b3a-42e4-925e-26023942def0";
+  const todo = {
+    id: "504744c7-4aa3-4af5-960b-3f7873d8e4d5", sprint_id: existingSprint.id,
+    title: "Prepare release", description: "Confirm the release checks", status: "TODO", priority: "HIGH",
+    assignee_id: assigneeId,
+  };
+  const working = { ...todo, id: "d04cad45-9eb6-4c95-be31-8b46b986aa49", title: "Write release notes", status: "IN_PROGRESS" };
+  const done = { ...todo, id: "fa58cc55-94da-4887-b2ad-4e0d437bf625", title: "Review scope", status: "DONE" };
+  const item = { id: "41b70a48-a853-44c4-badb-2385603a9499", task_id: todo.id, content: "Verify build", is_complete: false };
+  const detailPath = `/api/v1/tasks/${todo.id}`;
+  const checklistPath = `${detailPath}/checklist/${item.id}`;
+  const taskCreatePage = `${boardPath}/tasks/create`;
+  const taskEditPage = `${boardPath}/tasks/${todo.id}/edit`;
+  const taskForm = "form[aria-labelledby=task-form-heading]";
+  const taskFilters = "form[aria-label='Task filters']";
+  const toRows = (...tasks) => tasks.map((task) => ({ task }));
+  const detail = { task: todo, checklist: [item] };
+  const initialSprints = [200, listOf(existingSprint, secondSprint)];
+  const boardCalls = () => evaluate("window.boardProbe.calls");
+  const waitForBody = (value) => waitFor(() => evaluate(`document.body?.textContent.includes(${JSON.stringify(value)})`), value);
+  const waitForTaskBoard = async (path, ready, description) => {
+    try {
+      await waitFor(() => evaluate(`location.pathname === ${JSON.stringify(path)} && (${ready})`), description);
+    } catch (error) {
+      const calls = await evaluate("({ count: window.boardProbe.calls.length, recent: window.boardProbe.calls.slice(-10) })");
+      throw new Error(`${description}: current path ${await evaluate("location.pathname")}, API requests ${JSON.stringify(calls)}`, { cause: error });
+    }
+  };
+
+  const installBoardProbe = (context, steps, automaticGuard = false) => installProbe(context, `(() => {
+    const nativeFetch = window.fetch.bind(window);
+    const steps = ${JSON.stringify(steps)};
+    const automaticGuard = ${automaticGuard};
+    let nextStep = 0;
+    let signedOut = false;
+    const probe = window.boardProbe = { calls: [], pending: {} };
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input, location.href);
+      if (!url.pathname.startsWith('/api/v1/')) return nativeFetch(input, init);
+      const path = url.pathname + url.search;
+      const method = init?.method ?? 'GET';
+      const index = probe.calls.push({ method, path, ...(init?.body ? { body: JSON.parse(init.body) } : {}) }) - 1;
+      if (index >= 12) return Promise.resolve(Response.json({}, { status: 429 }));
+      if (automaticGuard && method === 'GET' && path === ${JSON.stringify(sprintPath)}) {
+        return Promise.resolve(signedOut
+          ? Response.json({}, { status: 401 })
+          : Response.json(${JSON.stringify(initialSprints[1])}));
+      }
+      const step = steps[nextStep++];
+      if (step === 'deferred') return new Promise((resolve, reject) => {
+        probe.pending[index] = {
+          signal: init.signal,
+          resolve: (status, body) => resolve(Response.json(body, { status })),
+          reject: () => reject(new TypeError('Fixture network failure')),
+        };
+      });
+      if (method === 'DELETE' && path === '/api/v1/auth/logout' && step?.[0] === 200) signedOut = true;
+      return Promise.resolve(Response.json(step?.[1] ?? {}, { status: step?.[0] ?? 500 }));
+    };
+  })()`);
+
+  const changeFields = async (selector, fields) => {
+    for (const [name, value] of Object.entries(fields)) {
+      await evaluate(`(() => {
+        const field = document.querySelector(${JSON.stringify(selector)}).elements.namedItem(${JSON.stringify(name)});
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, ${JSON.stringify(value)});
+        field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+      })()`);
+    }
+  };
+  const submitForm = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}).requestSubmit()`);
+  const fieldValue = (name) => evaluate(`document.querySelector(${JSON.stringify(taskForm)}).elements.namedItem(${JSON.stringify(name)}).value`);
+  const settleBoard = (index, status, body) => evaluate(`window.boardProbe.pending[${index}].resolve(${status}, ${JSON.stringify(body)})`);
+  const waitForBoardRequest = (index) => waitFor(() => evaluate(`Boolean(window.boardProbe.pending[${index}])`), `request ${index} to start`);
+  const switchSprint = (id) => evaluate(`(() => {
+    const select = Array.from(document.querySelectorAll('header select'))[0];
+    select.value = ${JSON.stringify(id)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+
+  await t.test("board groups all tasks, validates the three filters and switches to a fresh sprint", async (t) => {
+    await installBoardProbe(t, [[200, toRows(todo, working, done)], [200, []], [200, []]], true);
+    await go(boardPath, `document.body?.textContent.includes(${JSON.stringify(done.title)})`);
+    for (const task of [todo, working, done]) {
+      assert.equal(await evaluate(`document.querySelector('[aria-labelledby="column-${task.status}"]').textContent.includes(${JSON.stringify(task.title)})`), true);
+    }
+    assert.deepEqual(await boardCalls(), [observedGet, { method: "GET", path: taskList }]);
+    await changeFields(taskFilters, { assignee: "wrong" });
+    await submitForm(taskFilters);
+    await waitForBody("Enter a valid assignee UUID.");
+    assert.equal((await boardCalls()).length, 2);
+    await changeFields(taskFilters, { status: "DONE", priority: "HIGH", assignee: assigneeId });
+    await submitForm(taskFilters);
+    await waitForBody("No matching tasks.");
+    assert.deepEqual((await boardCalls())[2], {
+      method: "GET", path: `${taskList}?status=DONE&priority=HIGH&assignee=${assigneeId}`,
+    });
+    await switchSprint(secondSprint.id);
+    await waitForTaskBoard(otherBoard, "document.body?.textContent.includes('No matching tasks.')", "second sprint board");
+    assert.equal(await evaluate(`document.body.textContent.includes(${JSON.stringify(todo.title)})`), false);
+    const switched = (await boardCalls()).slice(3);
+    assert.ok(switched.length >= 2);
+    assert.deepEqual(switched.filter(({ path }) => path !== sprintPath), [{ method: "GET", path: `/api/v1${otherBoard}/tasks` }]);
+  });
+
+  await t.test("task dialog loads lazily, confirms checklist writes and restores keyboard focus", async (t) => {
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo)], [200, detail], "deferred", [403, { message: "secret detail" }]]);
+    await go(boardPath, `document.body?.textContent.includes(${JSON.stringify(todo.title)})`);
+    assert.equal((await boardCalls()).length, 2);
+    await evaluate(`document.querySelector('button[aria-haspopup=dialog]').focus()`);
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await send("Input.dispatchKeyEvent", { type: "char", text: "\r", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await waitForTaskBoard(boardPath, `document.querySelector('dialog')?.textContent.includes(${JSON.stringify(item.content)})`, "open checklist dialog");
+    assert.equal(await evaluate(`document.querySelector('dialog').matches(':modal') && document.activeElement.textContent === 'Close'`), true);
+    assert.equal(await evaluate(`document.querySelector('dialog').textContent.includes(${JSON.stringify(todo.description)})`), true);
+    assert.deepEqual((await boardCalls())[2], { method: "GET", path: detailPath });
+    await evaluate(`document.querySelector('dialog input[type=checkbox]').click()`);
+    await waitForBoardRequest(3);
+    assert.equal(await evaluate(`(() => { const box = document.querySelector('dialog input[type=checkbox]'); return box.disabled && !box.checked; })()`), true);
+    assert.deepEqual((await boardCalls())[3], { method: "PATCH", path: checklistPath, body: { is_complete: true } });
+    await settleBoard(3, 200, { item: { ...item, is_complete: true } });
+    await waitFor(() => evaluate(`document.querySelector('dialog input[type=checkbox]').checked`), "completed checkbox");
+    await evaluate(`document.querySelector('dialog input[type=checkbox]').click()`);
+    await waitForBody("You do not have permission to make this change.");
+    assert.deepEqual((await boardCalls())[4], { method: "PATCH", path: checklistPath, body: { is_complete: false } });
+    assert.equal(await evaluate(`document.querySelector('dialog input[type=checkbox]').checked && !document.body.textContent.includes('secret detail')`), true);
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor(() => evaluate(`!document.querySelector('dialog') && document.activeElement.matches('button[aria-haspopup=dialog]')`), "dialog to close and restore focus");
+  });
+
+  await t.test("create validates input, preserves fields on rejection, and sends a single valid POST", async (t) => {
+    await installBoardProbe(t, [[409, { message: "secret detail" }], "deferred", [200, toRows(todo)]], true);
+    await go(taskCreatePage, `Boolean(document.querySelector(${JSON.stringify(taskForm)}))`);
+    await changeFields(taskForm, { title: "  Prepare release  ", description: todo.description, priority: "HIGH", assignee_id: "invalid" });
+    await submitForm(taskForm);
+    await waitForBody("Enter a valid assignee UUID.");
+    assert.deepEqual(await boardCalls(), [observedGet]);
+
+    await changeFields(taskForm, { assignee_id: assigneeId });
+    await submitForm(taskForm);
+    await waitForBody("Task titles must be unique within a sprint.");
+    assert.equal(await fieldValue("title"), "  Prepare release  ");
+    assert.equal(await fieldValue("description"), todo.description);
+    assert.equal(await fieldValue("assignee_id"), assigneeId);
+    assert.equal(await evaluate("document.body.textContent.includes('secret detail')"), false);
+    await submitForm(taskForm);
+    await waitForBoardRequest(2);
+    await submitForm(taskForm);
+    const request = {
+      method: "POST", path: taskList, body: { title: todo.title, description: todo.description, priority: "HIGH", assignee_id: assigneeId },
+    };
+    assert.deepEqual(await boardCalls(), [observedGet, request, request]);
+    await settleBoard(2, 201, { task: todo });
+    await waitForTaskBoard(boardPath, `document.body?.textContent.includes(${JSON.stringify(todo.title)})`, "board after creation");
+  });
+
+  await t.test("edit sends only changed fields and preserves edits when Express denies the mutation", async (t) => {
+    const updated = { ...todo, status: "DONE", assignee_id: null };
+    await installBoardProbe(t, [[200, detail], [403, {}], [200, { task: updated }], [200, toRows(updated)]], true);
+    await go(taskEditPage, `Boolean(document.querySelector(${JSON.stringify(taskForm)}))`);
+    assert.equal(await fieldValue("title"), todo.title);
+    await submitForm(taskForm);
+    await waitForBody("Change at least one field before saving.");
+    assert.equal((await boardCalls()).length, 2);
+    await changeFields(taskForm, { status: "DONE", assignee_id: "" });
+    await submitForm(taskForm);
+    await waitForBody("You do not have permission to make this change.");
+    assert.equal(await fieldValue("status"), "DONE");
+    assert.equal(await fieldValue("assignee_id"), "");
+    await submitForm(taskForm);
+    await waitForTaskBoard(boardPath, `document.querySelector('[aria-labelledby=column-DONE]')?.textContent.includes(${JSON.stringify(todo.title)})`, "board after the confirmed edit");
+    const patch = { method: "PATCH", path: detailPath, body: { status: "DONE", assignee_id: null } };
+    assert.deepEqual((await boardCalls()).slice(2, 4), [patch, patch]);
+  });
+
+  await t.test("a status-only edit preserves a stored empty description", async (t) => {
+    const original = { ...todo, description: "" };
+    const updated = { ...original, status: "DONE" };
+    await installBoardProbe(t, [[200, { ...detail, task: original }], [200, { task: updated }], [200, toRows(updated)]], true);
+    await go(taskEditPage, `Boolean(document.querySelector(${JSON.stringify(taskForm)}))`);
+    assert.equal(await fieldValue("description"), "");
+    await submitForm(taskForm);
+    await waitForBody("Change at least one field before saving.");
+    assert.deepEqual(await boardCalls(), [observedGet, { method: "GET", path: detailPath }]);
+
+    await changeFields(taskForm, { status: "DONE" });
+    await submitForm(taskForm);
+    await waitForTaskBoard(boardPath, `document.querySelector('[aria-labelledby=column-DONE]')?.textContent.includes(${JSON.stringify(todo.title)})`, "board after the status-only edit");
+    assert.deepEqual((await boardCalls()).filter(({ method }) => method === "PATCH"), [
+      { method: "PATCH", path: detailPath, body: { status: "DONE" } },
+    ]);
+  });
+
+  await t.test("an uncertain task create requires a read-only recheck and a later explicit submission", async (t) => {
+    await installBoardProbe(t, [initialSprints, "deferred", [200, []], [401, {}]]);
+    await go(taskCreatePage, `Boolean(document.querySelector(${JSON.stringify(taskForm)}))`);
+    await changeFields(taskForm, { title: todo.title });
+    await submitForm(taskForm);
+    await waitForBoardRequest(1);
+    await evaluate("window.boardProbe.pending[1].reject()");
+    await waitForBody("Could not confirm creation.");
+    await submitForm(taskForm);
+    assert.equal((await boardCalls()).length, 2);
+    await clickButton("Recheck board");
+    await waitForBody("The earlier request could still have succeeded.");
+    assert.deepEqual((await boardCalls())[2], { method: "GET", path: taskList });
+    await clickButton("Review complete. Enable form");
+    assert.equal(await fieldValue("title"), todo.title);
+    assert.equal((await boardCalls()).length, 3);
+    await submitForm(taskForm);
+    await waitForBody("Sign in again before retrying.");
+    assert.deepEqual((await boardCalls()).map(({ method, path }) => ({ method, path })), [
+      observedGet, { method: "POST", path: taskList }, { method: "GET", path: taskList }, { method: "POST", path: taskList },
+    ]);
+  });
+
+  await t.test("resource failures stay on the board and Retry recovers", async (t) => {
+    await installBoardProbe(t, [initialSprints, [403, {}], [404, {}], [500, {}], [200, toRows(todo)]]);
+    await go(boardPath, "document.body?.textContent.includes('You do not have access to this sprint.')");
+    await clickButton("Retry");
+    await waitForBody("This sprint was not found.");
+    await clickButton("Retry");
+    await waitForBody("Could not load this sprint.");
+    await clickButton("Retry");
+    await waitForBody(todo.title);
+    assert.equal(await evaluate("location.pathname"), boardPath);
+  });
+
+  await t.test("leaving a pending task create aborts its view and suppresses a late result", async (t) => {
+    await installBoardProbe(t, [initialSprints, "deferred"]);
+    await go(taskCreatePage, `Boolean(document.querySelector(${JSON.stringify(taskForm)}))`);
+    await changeFields(taskForm, { title: todo.title });
+    await submitForm(taskForm);
+    await waitForBoardRequest(1);
+    await evaluate(`document.querySelector('nav[aria-label=Main] a[href="/"]').click()`);
+    await waitFor(() => evaluate("location.pathname === '/' && !document.body.textContent.includes('Saving task…')"), "home after canceling the task view");
+    assert.equal(await evaluate("window.boardProbe.pending[1].signal.aborted"), true);
+    await settleBoard(1, 201, { task: todo });
+    await evaluate(afterPaint);
+    assert.equal(await evaluate("location.pathname"), "/");
+    assert.equal(await evaluate(`document.body.textContent.includes(${JSON.stringify(todo.title)}) || document.body.textContent.includes('Saving task…')`), false);
+    assert.equal((await boardCalls()).length, 2);
+  });
+
+  const taskCreateSignOutRequests = [
+    observedGet,
+    { method: "POST", path: taskList, body: { title: todo.title, description: todo.description, priority: "MEDIUM", assignee_id: null } },
+    { method: "DELETE", path: "/api/v1/auth/logout" },
+  ];
+  const recheckTasks = { method: "GET", path: taskList };
+  const createIsLocked = () => evaluate(`document.querySelector(${JSON.stringify(taskForm)}).querySelector('fieldset').disabled`);
+
+  const startSignOutDuringTaskCreate = async () => {
+    await go(taskCreatePage, `Boolean(document.querySelector(${JSON.stringify(taskForm)}))`);
+    await changeFields(taskForm, { title: todo.title, description: todo.description });
+    await submitForm(taskForm);
+    await waitForBoardRequest(1);
+    await evaluate("document.querySelector('header details summary').click()");
+    await clickButton("Sign out");
+    await waitForBoardRequest(2);
+    assert.deepEqual(await boardCalls(), taskCreateSignOutRequests);
+  };
+
+  await t.test("failed sign-out requires reconciliation and a matching task permanently locks that form", async (t) => {
+    await installBoardProbe(t, [initialSprints, "deferred", "deferred", [500, {}], [200, toRows(todo)], [200, detail]]);
+    await startSignOutDuringTaskCreate();
+    await settleBoard(2, 500, {});
+    await waitForBody("Could not confirm sign-out.");
+    await settleBoard(1, 201, { task: todo });
+    await waitForBody("Could not confirm creation.");
+    assert.equal(await fieldValue("title"), todo.title);
+    assert.equal(await fieldValue("description"), todo.description);
+    assert.equal(await createIsLocked(), true);
+    await submitForm(taskForm);
+    assert.deepEqual(await boardCalls(), taskCreateSignOutRequests);
+
+    await clickButton("Recheck board");
+    await waitForBody("Could not load this sprint.");
+    assert.equal(await createIsLocked(), true);
+    await submitForm(taskForm);
+    assert.deepEqual(await boardCalls(), [...taskCreateSignOutRequests, recheckTasks]);
+
+    await clickButton("Recheck board");
+    await waitForBody("Task creation confirmed.");
+    assert.equal(await createIsLocked(), true);
+    assert.equal(await evaluate("document.body.textContent.includes('Review complete. Enable form')"), false);
+    await submitForm(taskForm);
+    assert.deepEqual(await boardCalls(), [...taskCreateSignOutRequests, recheckTasks, recheckTasks]);
+    await clickButton(todo.title);
+    await waitForTaskBoard(taskCreatePage, `document.querySelector('dialog')?.textContent.includes(${JSON.stringify(item.content)})`, "the matched task's details");
+    assert.deepEqual(await boardCalls(), [...taskCreateSignOutRequests, recheckTasks, recheckTasks, { method: "GET", path: detailPath }]);
+  });
+
+  await t.test("a create that settles before failed sign-out stays locked after a recheck finds no task", async (t) => {
+    await installBoardProbe(t, [initialSprints, "deferred", "deferred", [200, toRows(working)], [401, {}]]);
+    await startSignOutDuringTaskCreate();
+    await settleBoard(1, 201, { task: todo });
+    await waitForBody("Could not confirm creation.");
+    await submitForm(taskForm);
+    await clickButton("Recheck board");
+    assert.deepEqual(await boardCalls(), taskCreateSignOutRequests);
+
+    await settleBoard(2, 500, {});
+    await waitForBody("Could not confirm sign-out.");
+    await waitForBody("The earlier request could still have succeeded.");
+    assert.equal(await createIsLocked(), true);
+    await submitForm(taskForm);
+    assert.deepEqual(await boardCalls(), [...taskCreateSignOutRequests, recheckTasks]);
+
+    await clickButton("Review complete. Enable form");
+    assert.equal(await createIsLocked(), false);
+    assert.equal(await fieldValue("title"), todo.title);
+    assert.equal(await fieldValue("description"), todo.description);
+    assert.deepEqual(await boardCalls(), [...taskCreateSignOutRequests, recheckTasks]);
+    await submitForm(taskForm);
+    await waitForBody("Sign in again before retrying.");
+    assert.deepEqual(await boardCalls(), [...taskCreateSignOutRequests, recheckTasks, taskCreateSignOutRequests[1]]);
+  });
+
+  for (const first of ["create", "sign-out"]) {
+    await t.test(`successful sign-out invalidates the task form when ${first} settles first`, async (t) => {
+      await installBoardProbe(t, [initialSprints, "deferred", "deferred"]);
+      await startSignOutDuringTaskCreate();
+      if (first === "create") {
+        await settleBoard(1, 201, { task: todo });
+        await waitForBody("Could not confirm creation.");
+        assert.equal(await createIsLocked(), true);
+        await submitForm(taskForm);
+        await clickButton("Recheck board");
+        assert.deepEqual(await boardCalls(), taskCreateSignOutRequests);
+      }
+
+      await settleBoard(2, 200, { message: "Logged out" });
+      await waitFor(() => evaluate("location.pathname === '/auth/login'"), "sign-out redirect from the task form");
+      assert.equal(await evaluate("window.boardProbe.pending[1].signal.aborted"), true);
+      if (first === "sign-out") await settleBoard(1, 201, { task: todo });
+      await evaluate(afterPaint);
+      assert.equal(await evaluate("location.pathname"), "/auth/login");
+      assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(taskForm)}))`), false);
+      for (const stale of [todo.title, "Saving task…", "Could not confirm creation.", "Task creation confirmed.", "Could not confirm sign-out."]) {
+        assert.equal(await evaluate(`document.body.textContent.includes(${JSON.stringify(stale)})`), false);
+      }
+      assert.deepEqual(await boardCalls(), taskCreateSignOutRequests);
+    });
+  }
+
+  await t.test("sign-out waits for a pending refresh, suppresses replay and protects browser Back", async (t) => {
+    const refreshPath = "/api/v1/auth/refresh";
+    const logoutPath = "/api/v1/auth/logout";
+    await installBoardProbe(t, [[401, {}], "deferred", [200, { message: "Logged out" }], [401, {}]], true);
+    await go("/sprints", listed(existingSprint.name));
+    await switchSprint(existingSprint.id);
+    const pendingRefresh = await waitFor(async () => {
+      const index = (await boardCalls()).findIndex(({ path }) => path === refreshPath);
+      return index >= 0 ? { index } : undefined;
+    }, "the board's refresh");
+    await waitForTaskBoard(boardPath, "Boolean(document.querySelector('header details summary'))", "board with the account menu");
+    await evaluate("document.querySelector('header details summary').click()");
+    await clickButton("Sign out");
+    await waitForBody("Signing out…");
+    assert.deepEqual((await boardCalls()).map(({ path }) => path).filter((path) => path !== sprintPath), [taskList, refreshPath]);
+    await settleBoard(pendingRefresh.index, 200, {});
+    await waitFor(() => evaluate("location.pathname === '/auth/login'"), "sign-out redirect");
+    const afterLogout = await boardCalls();
+    assert.deepEqual(afterLogout.at(-1), { method: "DELETE", path: logoutPath });
+    await evaluate("history.back()");
+    await waitFor(() => evaluate(`window.boardProbe.calls.slice(${afterLogout.length}).some(({ path }) => path === ${JSON.stringify(refreshPath)}) && location.pathname === '/auth/login'`), "the previous protected route to reject the signed-out session");
+    assert.deepEqual((await boardCalls()).slice(afterLogout.length).map(({ path }) => path), [sprintPath, refreshPath]);
+    assert.equal(await evaluate(listed(existingSprint.name)), false);
   });
 
   assert.ifError(interceptionError);

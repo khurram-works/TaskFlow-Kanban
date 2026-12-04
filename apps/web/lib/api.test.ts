@@ -7,6 +7,7 @@ const sprints = "/api/v1/sprints";
 const refreshPath = "/api/v1/auth/refresh";
 const loginPath = "/api/v1/auth/login";
 const signupPath = "/api/v1/auth/signup";
+const logoutPath = "/api/v1/auth/logout";
 const credentials = { email: "fixture@example.invalid", password: "a test-only password" };
 
 function response(status: number) {
@@ -21,6 +22,130 @@ function deferred<T>() {
     reject = rejectPromise;
   });
   return { promise, resolve, reject };
+}
+
+test("sign-out waits for the refresh transport and stops stale replays", { timeout: 2000 }, async () => {
+  const refresh = deferred<Response>();
+  const logout = deferred<Response>();
+  const calls: string[] = [];
+  let session = true;
+  const client = createSessionCoordinator(async (path, init) => {
+    calls.push(path);
+    if (path === refreshPath) {
+      if (!session) return response(401);
+      session = true;
+      return refresh.promise;
+    }
+    if (path === logoutPath) {
+      assert.equal(init?.method, "DELETE");
+      assert.equal(init?.body, undefined);
+      return logout.promise.then((result) => { session = false; return result; });
+    }
+    return response(401);
+  });
+  const read = assert.rejects(client.authenticatedApiFetch(sprints), SessionSupersededError);
+  await setImmediate();
+  assert.deepEqual(calls, [sprints, refreshPath]);
+  const signOut = client.signOut();
+  const later = client.authenticatedApiFetch(sprints);
+  await setImmediate();
+  assert.deepEqual(calls, [sprints, refreshPath]);
+  refresh.resolve(response(200));
+  await read;
+  assert.deepEqual(calls, [sprints, refreshPath, logoutPath]);
+  logout.resolve(response(200));
+  assert.equal((await signOut).status, 200);
+  assert.equal((await later).status, 401);
+  assert.deepEqual(calls, [sprints, refreshPath, logoutPath, sprints, refreshPath]);
+});
+
+test("sign-out and login/signup share one queue through transport settlement", { timeout: 2000 }, async () => {
+  const login = deferred<Response>();
+  const logout = deferred<Response>();
+  const calls: string[] = [];
+  const caller = new AbortController();
+  const client = createSessionCoordinator(async (path) => {
+    calls.push(path);
+    if (path === loginPath) return login.promise;
+    if (path === logoutPath) return logout.promise;
+    return response(201);
+  });
+  const oldCredentials = assert.rejects(client.submitCredentials({ mode: "login", ...credentials }, caller.signal), { name: "AbortError" });
+  await setImmediate();
+  caller.abort();
+  await oldCredentials;
+  const signOut = client.signOut();
+  const nextCredentials = client.submitCredentials({ mode: "signup", ...credentials, name: "Fixture" });
+  await setImmediate();
+  assert.deepEqual(calls, [loginPath]);
+  login.resolve(response(200));
+  await setImmediate();
+  assert.deepEqual(calls, [loginPath, logoutPath]);
+  logout.resolve(response(200));
+  assert.equal((await signOut).status, 200);
+  assert.equal((await nextCredentials).status, 201);
+  assert.deepEqual(calls, [loginPath, logoutPath, signupPath]);
+});
+
+test("sign-out deadline aborts the transport and keeps the queue reserved until settlement", { timeout: 2000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const logout = deferred<Response>();
+  const started = deferred<AbortSignal>();
+  const calls: string[] = [];
+  const client = createSessionCoordinator(async (path, init) => {
+    calls.push(path);
+    if (path !== logoutPath) return response(200);
+    assert.ok(init?.signal);
+    started.resolve(init.signal);
+    return logout.promise;
+  });
+  const signOut = assert.rejects(client.signOut(), { name: "TimeoutError" });
+  const signal = await started.promise;
+  t.mock.timers.tick(10_000);
+  assert.equal(signal.aborted, true);
+  const read = client.authenticatedApiFetch(sprints);
+  await setImmediate();
+  assert.deepEqual(calls, [logoutPath]);
+  logout.reject(signal.reason);
+  await signOut;
+  assert.equal((await read).status, 200);
+  assert.deepEqual(calls, [logoutPath, sprints]);
+});
+
+for (const first of ["create", "sign-out"] as const) {
+  test(`a failed sign-out keeps a pending task create superseded when ${first} settles first`, { timeout: 2000 }, async () => {
+    const taskList = "/api/v1/sprints/example/tasks";
+    const write = deferred<Response>();
+    const logout = deferred<Response>();
+    const calls: string[] = [];
+    const client = createSessionCoordinator(async (path, init) => {
+      calls.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === logoutPath) return logout.promise;
+      assert.equal(path, taskList);
+      return init?.method === "POST" ? write.promise : response(200);
+    });
+    const suppressed = assert.rejects(
+      client.authenticatedApiFetch(taskList, { method: "POST", body: "{}" }, { replayOnUnauthorized: false }),
+      SessionSupersededError,
+    );
+    const signOut = client.signOut();
+    const reconciliation = client.authenticatedApiFetch(taskList);
+    const beforeReconciliation = [`POST ${taskList}`, `DELETE ${logoutPath}`];
+    await setImmediate();
+    assert.deepEqual(calls, beforeReconciliation);
+
+    if (first === "create") {
+      write.resolve(response(201));
+      await suppressed;
+      assert.deepEqual(calls, beforeReconciliation);
+    }
+    logout.resolve(response(500));
+    assert.equal((await signOut).status, 500);
+    if (first === "sign-out") write.resolve(response(201));
+    await suppressed;
+    assert.equal((await reconciliation).status, 200);
+    assert.deepEqual(calls, [...beforeReconciliation, `GET ${taskList}`]);
+  });
 }
 
 test("raw API transport includes cookies and preserves caller headers", async (t) => {

@@ -271,6 +271,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    | `Modal` | Reusable modal wrapper |
 
    - **Alignment note.** The specified filters are status, priority, and assignee. Free-text search semantics remain open.
+   - **Complete.** Added the protected dashboard, sprint selector, static Kanban columns, status, priority, and assignee filters, task detail dialog, checklist completion toggle, and task create and edit forms. Verified request validation, rejected and uncertain writes, focus restoration, route cancellation, and sign-out ordering with pending authentication requests. A superseded task create now requires reconciliation on the active form, and a status-only edit preserves a stored empty description. All 45 web unit tests and 30 production Chrome scenarios passed, including the 25 previous browser scenarios. Browser tests used a stub API. Lint, the production build, web TypeScript, and both Git diff checks passed. [Task unit tests](apps/web/lib/task-state.test.ts), [API client tests](apps/web/lib/api.test.ts), [browser tests](apps/web/test/app-router.browser.test.mjs)
 
 4. **Drag & Drop**  
    - Use `@dnd-kit` or `react-beautiful-dnd`.  

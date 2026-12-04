@@ -21,7 +21,7 @@ export class SessionRefreshError extends Error {
 
 export class SessionSupersededError extends Error {
   constructor() {
-    super("A credential submission superseded this request.");
+    super("An authentication operation superseded this request.");
     this.name = "SessionSupersededError";
   }
 }
@@ -97,15 +97,12 @@ export function createSessionCoordinator(
     return activeRefresh;
   }
 
-  function submitCredentials(credentials: Credentials, signal?: AbortSignal): Promise<Response> {
+  function queueAuthRequest(path: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
     if (signal?.aborted) return Promise.reject(signal.reason);
 
     generation += 1;
     completedRefresh = undefined;
-    // Reserve the queue before dispatching. Wait for the refresh fetch itself to
-    // settle so its Set-Cookie headers precede those of the new session.
-    const { mode, ...fields } = credentials;
-    const body = JSON.stringify(fields);
+    // Wait for earlier Set-Cookie responses before issuing or clearing cookies.
     const ready = credentialQueue ?? activeRefresh ?? Promise.resolve();
     const submission = ready.then(async () => {
       signal?.throwIfAborted();
@@ -119,8 +116,8 @@ export function createSessionCoordinator(
       };
       signal?.addEventListener("abort", cancel, { once: true });
       try {
-        const response = await transport(`${AUTH_PATH}/${mode}`, {
-          method: "POST", cache: "no-store", body, signal: controller.signal,
+        const response = await transport(`${AUTH_PATH}/${path}`, {
+          ...init, cache: "no-store", signal: controller.signal,
         });
         controller.signal.throwIfAborted();
         return response;
@@ -135,6 +132,14 @@ export function createSessionCoordinator(
     const settled = submission.then(release, release);
     credentialQueue = settled;
     return waitFor(submission, signal);
+  }
+
+  function submitCredentials({ mode, ...fields }: Credentials, signal?: AbortSignal) {
+    return queueAuthRequest(mode, { method: "POST", body: JSON.stringify(fields) }, signal);
+  }
+
+  function signOut() {
+    return queueAuthRequest("logout", { method: "DELETE" });
   }
 
   async function authenticatedApiFetch(
@@ -181,7 +186,7 @@ export function createSessionCoordinator(
     }
   }
 
-  return { authenticatedApiFetch, submitCredentials };
+  return { authenticatedApiFetch, submitCredentials, signOut };
 }
 
-export const { authenticatedApiFetch, submitCredentials } = createSessionCoordinator();
+export const { authenticatedApiFetch, submitCredentials, signOut } = createSessionCoordinator();
