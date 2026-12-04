@@ -278,6 +278,7 @@ All routes (except `/api/auth/*`) use NextAuth’s session guard. Return `401` i
    - Persist status change via PATCH `/api/tasks/:id`.  
    - Optimistic UI updates: update task status locally, rollback on error.
    - **Alignment note.** Persist status changes through `PATCH /api/v1/tasks/:id`. Enforce the task update permissions in SPEC.md §3. Choose the drag-and-drop library when planning the approved task.
+   - **Complete.** Added cross-column status moves with pinned `@dnd-kit/core@6.3.1`, optimistic SWR updates, and a per-sprint operation lock that survives client-side navigation. Verified pointer, emulated touch, keyboard and focus behavior, status-only PATCH without replay, rollback, and fresh board reads after settlement. An uncertain move blocks that task for the current app runtime while a successful reconciliation read unlocks other tasks. Three Chrome regressions reproduced the review findings and passed after correction. Denied task rows stayed hidden through pending and failed retries until a valid fresh response arrived, filters worked after the drag surface disappeared and recovered, and Escape canceled the drag after Tab or Shift+Tab moved focus. All 55 web unit tests and 48 production Chrome scenarios passed with zero failures, skips, or cancellations. Chrome used a stub API. Lint, production build, web TypeScript, and both Git diff checks passed. [Task move tests](apps/web/lib/task-move.test.ts), [browser tests](apps/web/test/app-router.browser.test.mjs)
 
 5. **Styling**  
    - Tailwind CSS with component‑based classes.  

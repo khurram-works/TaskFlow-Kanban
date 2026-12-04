@@ -1031,5 +1031,380 @@ test("production App Router authentication and sprint state", { timeout: 90_000 
     assert.equal(await evaluate(listed(existingSprint.name)), false);
   });
 
+  const moveHandle = (task = todo) => `[data-drag-task="${task.id}"]`;
+  const inColumn = (task, status) => `Boolean(document.querySelector('[aria-labelledby="column-${status}"] ${moveHandle(task)}'))`;
+  const handleLocked = (task = todo) => evaluate(`document.querySelector('${moveHandle(task)}')?.getAttribute('aria-disabled') === 'true'`);
+  const moveRequests = async () => (await boardCalls()).filter(({ method }) => method === "PATCH");
+  const statusPatch = (task, status) => ({ method: "PATCH", path: `/api/v1/tasks/${task.id}`, body: { status } });
+  const keyPress = async (code, modifiers = 0) => {
+    const key = code === "Space" ? " " : code;
+    const windowsVirtualKeyCode = { Space: 32, Enter: 13, Escape: 27, Tab: 9, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 }[code];
+    const params = { code, key, modifiers, windowsVirtualKeyCode };
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...params });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", ...params });
+  };
+  const focusHandle = (task = todo) => evaluate(`document.querySelector('${moveHandle(task)}').focus()`);
+  const keyboardPick = async (task = todo, key = "Space") => {
+    await focusHandle(task);
+    await keyPress(key);
+    await waitForBody(`Picked up ${task.title}.`);
+    await evaluate(afterPaint);
+  };
+  const keyboardMove = async (task = todo, direction = "ArrowRight") => {
+    await keyboardPick(task);
+    await keyPress(direction);
+    await keyPress("Space");
+  };
+  const setBoardViewport = async (t, width, height) => {
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    t.after(() => send("Emulation.clearDeviceMetricsOverride"));
+  };
+  const center = (selector) => evaluate(`(() => {
+    const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+  })()`);
+  const mouse = (type, position, buttons = 0) => send("Input.dispatchMouseEvent", {
+    type, ...position, button: type === "mouseMoved" ? "none" : "left", buttons, clickCount: 1,
+  });
+  const pointerDrag = async (task, destination) => {
+    const source = await center(moveHandle(task));
+    await mouse("mousePressed", source, 1);
+    await mouse("mouseMoved", { x: source.x + 12, y: source.y }, 1);
+    await waitForBody(`Picked up ${task.title}.`);
+    await mouse("mouseMoved", destination, 1);
+    await evaluate(afterPaint);
+    await mouse("mouseReleased", destination);
+  };
+  const boardReady = (task = todo) => go(boardPath, `Boolean(document.querySelector('${moveHandle(task)}'))`);
+
+  await t.test("pointer drop into an empty column is optimistic, locks peers and ignores an older GET", async (t) => {
+    await setBoardViewport(t, 1100, 850);
+    const previous = toRows(todo, done);
+    const saved = { ...todo, status: "IN_PROGRESS" };
+    await installBoardProbe(t, [initialSprints, [200, previous], "deferred", "deferred", [200, toRows(saved, done)]]);
+    await boardReady();
+    await evaluate("window.dispatchEvent(new Event('online'))");
+    await waitForBoardRequest(2);
+    await pointerDrag(todo, await center('[aria-labelledby="column-IN_PROGRESS"]'));
+    await waitForBoardRequest(3);
+    assert.equal(await evaluate(inColumn(todo, "IN_PROGRESS")), true);
+    assert.equal(await handleLocked(done), true);
+    assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+    await focusHandle(done);
+    await keyPress("Space");
+    await keyPress("ArrowLeft");
+    await keyPress("Space");
+    await settleBoard(2, 200, previous);
+    await evaluate(afterPaint);
+    assert.equal(await evaluate(inColumn(todo, "IN_PROGRESS")), true);
+    assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+    await settleBoard(3, 200, { task: saved });
+    await waitForBody("Move saved. Current status: In Progress.");
+    assert.equal(await handleLocked(done), false);
+    assert.deepEqual((await boardCalls()).at(-1), { method: "GET", path: taskList });
+  });
+
+  for (const [layout, width, direction, dropKey] of [["horizontal", 1100, "ArrowRight", "Enter"], ["stacked", 480, "ArrowDown", "Space"]]) {
+    await t.test(`${layout} keyboard drag preserves Tab navigation and restores focus`, async (t) => {
+      await setBoardViewport(t, width, 900);
+      const saved = { ...todo, status: "IN_PROGRESS" };
+      await installBoardProbe(t, [initialSprints, [200, toRows(todo, done)], [200, { task: saved }], [200, toRows(saved, done)]]);
+      await boardReady();
+      await keyboardPick(todo, dropKey);
+      await keyPress("Tab");
+      assert.equal(await evaluate(`document.activeElement.matches('${moveHandle()}')`), false);
+      await keyPress("ArrowLeft");
+      assert.deepEqual(await moveRequests(), []);
+      await keyPress("Tab", 8);
+      assert.equal(await evaluate(`document.activeElement.matches('${moveHandle()}')`), true);
+      await keyPress(direction);
+      await waitForBody("Destination: In Progress.");
+      await keyPress(dropKey);
+      await waitForBody("Move saved. Current status: In Progress.");
+      assert.equal(await evaluate(inColumn(todo, "IN_PROGRESS")), true);
+      assert.equal(await evaluate(`document.activeElement.matches('${moveHandle()}')`), true);
+      assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+    });
+  }
+
+  await t.test("same-column, outside and Escape-canceled drops send no PATCH", async (t) => {
+    await setBoardViewport(t, 1100, 850);
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo)]]);
+    await boardReady();
+    await keyboardPick();
+    await keyPress("ArrowLeft");
+    await keyPress("Space");
+    await waitForBody("No status change.");
+    await keyboardPick();
+    await keyPress("ArrowRight");
+    await waitForBody("Destination: In Progress.");
+    await keyPress("Escape");
+    await waitForBody("Move canceled.");
+    await pointerDrag(todo, { x: 5, y: 30 });
+    await waitForBody("No status change.");
+    assert.deepEqual(await moveRequests(), []);
+    assert.equal(await evaluate(inColumn(todo, "TODO")), true);
+  });
+
+  await t.test("Escape cancels a keyboard drag after Tab or Shift+Tab changes focus", async (t) => {
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo, done)]]);
+    await boardReady();
+    const applyFilters = `document.querySelector(${JSON.stringify(`${taskFilters} button[type=submit]`)})`;
+    for (const modifiers of [0, 8]) {
+      await keyboardPick();
+      await keyPress("ArrowRight");
+      await waitForBody("Destination: In Progress.");
+      await keyPress("Tab", modifiers);
+      const movedFocus = await evaluate("document.activeElement.outerHTML");
+      assert.equal(await evaluate(`document.activeElement.matches('${moveHandle()}')`), false);
+      assert.equal(await evaluate(`${applyFilters}.disabled`), true, "Tab leaves the drag active");
+      await keyPress("Escape");
+      await evaluate(afterPaint);
+      assert.equal(await evaluate(`${applyFilters}.disabled`), false, "Escape unlocks filters after focus leaves the handle");
+      await waitForBody("Move canceled.");
+      assert.equal(await evaluate("document.activeElement.outerHTML"), movedFocus);
+      assert.deepEqual(await moveRequests(), []);
+    }
+  });
+
+  await t.test("recovering the board after its drag surface disappears restores filtering", async (t) => {
+    await installBoardProbe(t, [[200, toRows(todo, done)], "deferred", [200, toRows(todo, done)], [200, toRows(done)]], true);
+    await boardReady();
+    // Let the initial task-list GET leave SWR's 2-second deduplication window.
+    await delay(2200);
+    await evaluate("window.dispatchEvent(new Event('online'))");
+    const readIndex = await waitFor(() => evaluate(`window.boardProbe.calls.findIndex((call, index) =>
+      call.path === ${JSON.stringify(taskList)} && window.boardProbe.pending[index]) + 1`), "pending task-list revalidation") - 1;
+    await keyboardPick();
+    await settleBoard(readIndex, 403, {});
+    await waitForBody("You do not have access to this sprint.");
+    assert.equal(await evaluate(inColumn(todo, "TODO")), false);
+    await clickButton("Retry");
+    await waitFor(() => evaluate(inColumn(todo, "TODO")), "the recovered board");
+    await changeFields(taskFilters, { status: "DONE" });
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(`${taskFilters} button[type=submit]`)}).disabled`), false);
+    await clickButton("Apply filters");
+    await waitFor(() => evaluate(inColumn(done, "DONE")), "the filtered Done task");
+    assert.equal(await evaluate(inColumn(todo, "TODO")), false);
+    assert.deepEqual((await boardCalls()).at(-1), { method: "GET", path: `${taskList}?status=DONE` });
+    assert.deepEqual(await moveRequests(), []);
+  });
+
+  await t.test("a filtered keyboard drop focuses the heading and leaves the saved card visible after clearing filters", async (t) => {
+    await setBoardViewport(t, 1100, 850);
+    const saved = { ...todo, status: "IN_PROGRESS" };
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo, done)], [200, toRows(todo)], "deferred", [200, toRows(saved, done)], [200, toRows(saved, done)]]);
+    await boardReady();
+    await changeFields(taskFilters, { status: "TODO" });
+    await submitForm(taskFilters);
+    await waitFor(() => evaluate(`!document.querySelector('${moveHandle(done)}')`), "filtered-out task");
+    await keyboardMove();
+    await waitForBoardRequest(3);
+    await waitForBody("The destination is hidden by the active filter.");
+    await waitFor(() => evaluate("document.activeElement.tagName === 'H1'"), "board heading to receive focus");
+    assert.equal(await evaluate(inColumn(todo, "TODO")), false);
+    assert.equal(await evaluate("document.querySelector('button:disabled').textContent === 'Apply filters'"), true);
+    await settleBoard(3, 200, { task: saved });
+    await waitForBody("Move saved. Current status: In Progress.");
+    await clickButton("Clear filters");
+    await waitFor(() => evaluate(inColumn(todo, "IN_PROGRESS")), "saved card after clearing the filter");
+    assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+  });
+
+  await t.test("touch scrolls outside the handle and can move a task into an empty column", async (t) => {
+    await setBoardViewport(t, 1100, 540);
+    await send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    t.after(() => send("Emulation.setTouchEmulationEnabled", { enabled: false }));
+    const saved = { ...todo, status: "IN_PROGRESS" };
+    const backlog = Array.from({ length: 6 }, (_, index) => ({
+      ...todo, id: `00000000-0000-4000-8000-00000000000${index}`, title: `Backlog ${index}`,
+    }));
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo, ...backlog)], [200, { task: saved }], [200, toRows(saved, ...backlog)]]);
+    await boardReady();
+    const touch = (type, position) => send("Input.dispatchTouchEvent", { type, touchPoints: position ? [position] : [] });
+    const source = await center(moveHandle());
+    const destination = await center('[aria-labelledby="column-IN_PROGRESS"] h2');
+    let touching = false;
+    try {
+      await touch("touchStart", source);
+      touching = true;
+      await touch("touchMove", { x: source.x + 25, y: source.y });
+      await waitForBody(`Picked up ${todo.title}.`);
+      await touch("touchMove", destination);
+      await waitForBody("Destination: In Progress.");
+      await touch("touchEnd");
+      touching = false;
+    } finally {
+      if (touching) await touch("touchCancel");
+    }
+    await waitForBody("Move saved. Current status: In Progress.");
+    assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+    await touch("touchStart", { x: 40, y: 460 });
+    await touch("touchMove", { x: 40, y: 350 });
+    await touch("touchMove", { x: 40, y: 250 });
+    await touch("touchEnd");
+    await waitFor(() => evaluate("scrollY > 0"), "page scroll outside the drag handle");
+  });
+
+  await t.test("a forbidden move rolls back, refreshes visibility, and does not replay", async (t) => {
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo)], "deferred", [200, toRows(todo)]]);
+    await boardReady();
+    await keyboardMove();
+    await waitForBoardRequest(2);
+    assert.equal(await evaluate(inColumn(todo, "IN_PROGRESS")), true);
+    await settleBoard(2, 403, {});
+    await waitForBody("You do not have permission to move this task.");
+    await waitFor(() => evaluate(inColumn(todo, "TODO")), "rolled back task");
+    await waitFor(async () => !await handleLocked(), "definitive rejection to release the task");
+    assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+  });
+
+  await t.test("a move rejected with 401 goes through the route guard without replay", async (t) => {
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo)], [401, {}]]);
+    await boardReady();
+    await keyboardMove();
+    await waitFor(() => evaluate("location.pathname === '/auth/login'"), "sign-in redirect after the move rejection");
+    assert.deepEqual(await boardCalls(), [
+      observedGet, { method: "GET", path: taskList }, statusPatch(todo, "IN_PROGRESS"),
+    ]);
+  });
+
+  await t.test("the PATCH deadline does not release the sprint lock before transport settlement", async (t) => {
+    await installBoardProbe(t, [initialSprints, [200, toRows(todo, working)], "deferred", [200, toRows(todo, working)]]);
+    await boardReady();
+    await evaluate(`(() => {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const deadline = window.boardProbe.deadline = new AbortController();
+      AbortSignal.timeout = (ms) => {
+        AbortSignal.timeout = timeout;
+        return deadline.signal;
+      };
+    })()`);
+    await keyboardMove();
+    await waitForBoardRequest(2);
+    await evaluate("window.boardProbe.deadline.abort(new DOMException('Fixture timeout', 'TimeoutError'))");
+    assert.equal(await evaluate("window.boardProbe.pending[2].signal.aborted"), true);
+    assert.equal(await handleLocked(working), true);
+    assert.equal((await boardCalls()).length, 3);
+    await evaluate("window.boardProbe.pending[2].reject()");
+    await waitForBody("Move outcome is uncertain. Current status: Todo.");
+    assert.equal(await handleLocked(todo), true);
+    assert.equal(await handleLocked(working), false);
+    assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+  });
+
+  await t.test("a denied move reconciliation stays hidden through failed retries until fresh rows arrive", async (t) => {
+    await installBoardProbe(t, [
+      initialSprints, [200, toRows(todo, done)], [500, {}], [403, {}], "deferred", "deferred", "deferred", "deferred",
+    ]);
+    await boardReady();
+    await keyboardMove();
+    const accessError = "You do not have access to this sprint.";
+    const assertHidden = async () => {
+      assert.equal(await evaluate(`Boolean(document.querySelector('${moveHandle(todo)}, ${moveHandle(done)}'))`), false,
+        "previously cached cards stay hidden");
+    };
+    await waitForBody(accessError);
+    await assertHidden();
+    let lastError = accessError;
+    for (const [index, status, body] of [[4, 403, {}], [5, 500, {}], [6, 200, {}], [7, 200, toRows(working)]]) {
+      await clickButton("Retry");
+      await waitForBoardRequest(index);
+      await evaluate(afterPaint);
+      await assertHidden();
+      assert.equal(await evaluate(`document.querySelector('[role=alert]')?.textContent.includes(${JSON.stringify(lastError)})`), true);
+      await settleBoard(index, status, body);
+      if (index < 7) {
+        await waitFor(() => evaluate("Array.from(document.querySelectorAll('button')).some(b => !b.disabled && b.textContent.trim() === 'Retry')"), "Retry to be available after the failed read");
+        lastError = status === 403 ? accessError : "Could not load this sprint.";
+        await waitForBody(lastError);
+        await assertHidden();
+      }
+    }
+    await waitFor(() => evaluate(inColumn(working, "IN_PROGRESS")), "fresh authorized task rows");
+    await assertHidden();
+    assert.equal(await handleLocked(working), false);
+    assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+  });
+
+  for (const [observed, message] of [
+    ["IN_PROGRESS", "Current status: In Progress."],
+    ["TODO", "Current status: Todo."],
+    ["DONE", "Current status: Done."],
+    [null, "The task is no longer visible."],
+  ]) {
+    await t.test(`uncertain PATCH reconciliation preserves the task lock when the read shows ${observed ?? "absence"}`, async (t) => {
+      const found = observed ? { ...todo, status: observed } : undefined;
+      const rows = found ? toRows(found, working) : toRows(working);
+      const failRead = observed === "TODO";
+      const peerMoved = { ...working, status: "DONE" };
+      await installBoardProbe(t, [
+        initialSprints, [200, toRows(todo, working)], "deferred",
+        ...(failRead ? [[500, {}]] : []), [200, rows], [200, { task: peerMoved }],
+        [200, found ? toRows(found, peerMoved) : toRows(peerMoved)],
+      ]);
+      await boardReady();
+      await keyboardMove();
+      await waitForBoardRequest(2);
+      if (observed === "IN_PROGRESS") await evaluate("window.boardProbe.pending[2].reject()");
+      else if (observed === "DONE") await settleBoard(2, 200, { task: { ...todo, status: "TODO" } });
+      else await settleBoard(2, 500, {});
+      if (failRead) {
+        await waitForBody("Could not load this sprint.");
+        assert.equal(await handleLocked(working), true);
+        await clickButton("Retry");
+      }
+      await waitForBody(message);
+      assert.equal(await handleLocked(working), false);
+      if (observed) {
+        assert.equal(await evaluate(inColumn(todo, observed)), true);
+        assert.equal(await handleLocked(todo), true);
+        await focusHandle(todo);
+        await keyPress("Space");
+        await keyPress("ArrowRight");
+        await keyPress("Space");
+      } else assert.equal(await evaluate(`Boolean(document.querySelector('${moveHandle()}'))`), false);
+      assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+      await keyboardMove(working);
+      await waitForBody("Move saved. Current status: Done.");
+      assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS"), statusPatch(working, "DONE")]);
+      if (observed) assert.equal(await handleLocked(todo), true);
+    });
+  }
+
+  for (const returnBefore of [true, false]) {
+    await t.test(`the move lock survives navigation when returning ${returnBefore ? "before" : "after"} transport settlement`, async (t) => {
+      await installBoardProbe(t, [[200, toRows(todo, done)], "deferred", [200, toRows(todo, done)]], true);
+      await boardReady();
+      await keyboardMove();
+      await waitForBoardRequest(2);
+      await evaluate("document.querySelector('nav[aria-label=Main] a[href=\"/\"]').click()");
+      await waitFor(() => evaluate("location.pathname === '/'"), "navigation away from pending move");
+      assert.equal(await evaluate("window.boardProbe.pending[2].signal.aborted"), true);
+      const back = () => evaluate("history.back()");
+      if (returnBefore) {
+        await back();
+        await waitForTaskBoard(boardPath, "document.body.textContent.includes('Saving task move…')", "remounted board with a pending move");
+        assert.equal((await boardCalls()).filter(({ path, method }) => path === taskList && method === "GET").length, 1);
+        assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+      }
+      await settleBoard(2, 200, { task: { ...todo, status: "IN_PROGRESS" } });
+      if (!returnBefore) {
+        await evaluate(afterPaint);
+        assert.equal(await evaluate("location.pathname"), "/");
+        assert.equal(await evaluate("document.body.textContent.includes('Move saved.')"), false);
+        assert.equal((await boardCalls()).filter(({ path, method }) => path === taskList && method === "GET").length, 1);
+        await back();
+      }
+      await waitForTaskBoard(boardPath, "document.body.textContent.includes('Move outcome is uncertain. Current status: Todo.')", "fresh reconciliation on the current activation");
+      assert.equal(await evaluate(inColumn(todo, "TODO")), true);
+      assert.equal(await handleLocked(todo), true);
+      assert.equal(await handleLocked(done), false);
+      assert.equal(await evaluate("document.activeElement.tagName === 'BODY'"), true);
+      assert.deepEqual(await moveRequests(), [statusPatch(todo, "IN_PROGRESS")]);
+      assert.equal((await boardCalls()).filter(({ path, method }) => path === taskList && method === "GET").length, 2);
+    });
+  }
+
   assert.ifError(interceptionError);
 });

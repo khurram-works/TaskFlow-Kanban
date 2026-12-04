@@ -145,7 +145,7 @@ export function createSessionCoordinator(
   async function authenticatedApiFetch(
     path: string,
     init?: RequestInit,
-    options?: { replayOnUnauthorized?: boolean },
+    options?: { replayOnUnauthorized?: boolean; onPatchDispatch?: () => void },
   ): Promise<Response> {
     const pathname = new URL(apiUrl(path), "http://localhost").pathname;
     const headers = new Headers(init?.headers);
@@ -168,6 +168,7 @@ export function createSessionCoordinator(
 
     assertCurrent();
     try {
+      if (request.method === "PATCH") options?.onPatchDispatch?.();
       const response = await transport(path, request);
       assertCurrent();
       if (response.status !== 401 || options?.replayOnUnauthorized === false) return response;
@@ -180,6 +181,7 @@ export function createSessionCoordinator(
       if (outcome.status === "invalid") return response;
       if (outcome.status === "failed") throw outcome.error;
 
+      if (request.method === "PATCH") options?.onPatchDispatch?.();
       return await transport(path, request);
     } finally {
       assertCurrent();

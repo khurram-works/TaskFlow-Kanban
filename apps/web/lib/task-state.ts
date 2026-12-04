@@ -151,11 +151,14 @@ function parseChecklistEntry(value: unknown, taskId: string, itemId?: string): C
   return { id, task_id, content, is_complete };
 }
 
-async function taskRequest(path: string, signal: AbortSignal, expected: number, init?: RequestInit) {
+async function taskRequest(
+  path: string, signal: AbortSignal, expected: number, init?: RequestInit,
+  options?: Parameters<typeof authenticatedApiFetch>[2],
+) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(deadlineMs)]);
   const response = await authenticatedApiFetch(path, {
     ...init, cache: "no-store", redirect: "error", signal: deadline,
-  }, init?.method === "POST" ? { replayOnUnauthorized: false } : undefined);
+  }, init?.method === "POST" ? { replayOnUnauthorized: false } : options);
   if (!response.ok) throw new TaskHttpError(response.status);
   if (response.status !== expected) throw new Error("Unexpected task response.");
   const body: unknown = await response.json();
@@ -190,10 +193,13 @@ export async function createTask(sprintId: string, fields: TaskFields, signal: A
   return parseTask(task, sprintId);
 }
 
-export async function updateTask(sprintId: string, taskId: string, fields: Partial<TaskFields>, signal: AbortSignal) {
+export async function updateTask(
+  sprintId: string, taskId: string, fields: Partial<TaskFields>, signal: AbortSignal,
+  options?: Parameters<typeof authenticatedApiFetch>[2],
+) {
   const { task } = record(await taskRequest(taskPath(taskId), signal, 200, {
     method: "PATCH", body: JSON.stringify(fields),
-  }));
+  }, options));
   return parseTask(task, sprintId, taskId);
 }
 
